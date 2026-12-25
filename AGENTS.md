@@ -19,6 +19,7 @@
 - 仅编译/测试 Rust 静态主控（含架构门禁 + `cargo test` + `clippy -D warnings`）：`./src/build.sh --rust`
 - 编译内核模块并校验 ELF/CRC：`./src/build.sh`
 - 仅校验打包门禁与生成 zip：`./src/build.sh --pack-only`
+- 发版前校验（版本/ABI/`versionCode`/`release-notes/<TAG>.md`）：`./src/build.sh --release-check`
 - 构建并打包全量（Rust 静态二进制 + `cvchg.ko` + 全部门禁）：`./src/build.sh --all --pack`
 
 ## 4. 核心架构不变量与开发红线

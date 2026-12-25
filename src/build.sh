@@ -9,6 +9,7 @@
 #     ./src/build.sh --pack            # 编译 cvchg.ko（并校验 bin/cvchg）后打包 zip
 #     ./src/build.sh --all --pack      # 全量编译（Rust + ko）+ 全部门禁 + 打包 zip
 #     ./src/build.sh --pack-only       # 仅校验产物门禁（bin/cvchg + ko + 脚本/JS）后打包
+#     ./src/build.sh --release-check   # 仅校验发版前门禁（版本/ABI/versionCode/release-notes）
 #     ./src/build.sh mymod.c [--pack]  # 编译同目录其它内核模块 .c（输出 产物/<mod>.ko）
 #
 #   环境变量：
@@ -59,6 +60,7 @@ fi
 DO_BUILD_KO=1
 DO_BUILD_RUST=0
 DO_PACK=0
+DO_RELEASE_CHECK=0
 SRC_FILE=""
 EXPLICIT_RUST_ONLY=0
 
@@ -66,6 +68,7 @@ for arg in "$@"; do
     case "$arg" in
         --pack) DO_PACK=1 ;;
         --pack-only) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=1 ;;
+        --release-check) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=0; DO_RELEASE_CHECK=1 ;;
         --rust) DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=1 ;;
         --ko) DO_BUILD_KO=1; EXPLICIT_RUST_ONLY=0 ;;
         --all) DO_BUILD_KO=1; DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=0 ;;
@@ -265,6 +268,33 @@ verify_version_consistency() {
     fi
     echo "-- 版本一致性校验 OK: $prop_ver (Cargo.toml == sys.rs == module.prop, KO_ABI=$c_abi) --"
 }
+
+verify_release_notes() {
+    local prop_ver ver_code notes_file
+    verify_version_consistency
+    prop_ver="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
+    ver_code="$(awk -F= '$1=="versionCode"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
+    if [[ ! "$ver_code" =~ ^[0-9]+$ ]] || [ "$ver_code" -le 0 ]; then
+        echo "错误: module.prop 中 versionCode 非法: '$ver_code'" >&2
+        exit 1
+    fi
+    notes_file="$REPO_ROOT/release-notes/${prop_ver}.md"
+    if [ ! -s "$notes_file" ] || [ -z "$(tr -d '[:space:]' < "$notes_file")" ]; then
+        echo "错误: 缺少或为空的发版更新日志: release-notes/${prop_ver}.md" >&2
+        echo "提示: 请先补写正文（无需手写 KMI 矩阵与 SHA256，CI 会自动拼接）。" >&2
+        exit 1
+    fi
+    if LC_ALL=C grep -q $'\r' "$notes_file"; then
+        echo "错误: release-notes/${prop_ver}.md 含 CRLF 换行，请转为 LF。" >&2
+        exit 1
+    fi
+    echo "-- 发版前校验 OK: $prop_ver (versionCode=$ver_code, release-notes/${prop_ver}.md) --"
+}
+
+if [ "$DO_RELEASE_CHECK" = "1" ]; then
+    verify_release_notes
+    exit 0
+fi
 
 verify_rust_bin() {
     local bin_path="$1"

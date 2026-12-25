@@ -372,14 +372,25 @@ jobs:
             PRERELEASE_ARGS=(--prerelease)
           fi
           DEPLOY_UPDATE_FEED=false
-          # Deploy stable releases automatically; allow v2.4.4-beta.2 once for end-to-end updateJson verification.
-          if [ "$IS_PRERELEASE" = "false" ] || [ "$TAG" = "v2.4.4-beta.2" ]; then
+          if [ "$IS_PRERELEASE" = "false" ]; then
             DEPLOY_UPDATE_FEED=true
           fi
           echo "DEPLOY_UPDATE_FEED=$DEPLOY_UPDATE_FEED"
-          cat > release_notes.md <<EOF
-          ## cvchg ${TAG} — 欧加系多机型 Rust 统一恒压充电控制模块（多 KMI 通用版）
 
+          NOTES_FILE="release-notes/${TAG}.md"
+          if [ ! -s "$NOTES_FILE" ] || [ -z "$(tr -d '[:space:]' < "$NOTES_FILE")" ]; then
+            echo "::error::Missing or empty release notes file: $NOTES_FILE (run ./src/build.sh --release-check before tagging)"
+            exit 1
+          fi
+          if LC_ALL=C grep -q $'\r' "$NOTES_FILE"; then
+            echo "::error::$NOTES_FILE contains CRLF line endings; convert to LF before tagging"
+            exit 1
+          fi
+
+          {
+            cat "$NOTES_FILE"
+            printf '\n---\n\n'
+            cat <<EOF
           ### 内置 GKI KMI 内核模块矩阵（含实验性 6.1 / 6.18 收录状态）
           ${KMI_REPORT}
 
@@ -390,6 +401,7 @@ jobs:
           $(cat 产物/SHA256SUMS.txt)
           \`\`\`
           EOF
+          } > release_notes.md
 
           echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
           echo "DEPLOY_UPDATE_FEED=$DEPLOY_UPDATE_FEED" >> "$GITHUB_ENV"
