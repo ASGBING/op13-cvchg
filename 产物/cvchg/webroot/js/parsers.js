@@ -366,24 +366,24 @@
     var apSvoocTrCap = apVphyCap && voocDisCap;
     if (apVphyCap) {
       if (ufcsTrCap && apSvoocTrCap) {
-        return "UFCS / AP-SVOOC 降档按需复位（本机均支持）· 含 180min 兜底";
+        return "充电器限流降档时自动模拟重插以恢复功率，本机 UFCS / AP-SVOOC 均支持";
       }
       if (ufcsTrCap) {
-        return "仅 UFCS 生效（本机缺少 VOOC_DISABLE 节点，SVOOC 不支持）· 降档按需复位，含 180min 兜底";
+        return "充电器限流降档时自动模拟重插以恢复功率，本机仅支持 UFCS";
       }
       if (apSvoocTrCap) {
-        return "仅 AP-SVOOC 生效（本机无 UFCS 节点）· 降档按需复位，含 180min 兜底";
+        return "充电器限流降档时自动模拟重插以恢复功率，本机仅支持 AP-SVOOC";
       }
-      return "本机暂不支持（缺少 UFCS 与 VOOC_DISABLE 节点）";
+      return "本机缺少所需控制节点，暂不支持";
     }
     if (adspAssistCap) {
       return ufcsTrCap
-        ? "仅 UFCS 生效（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
-        : "本机暂不支持（无 UFCS 节点且高通 ADSP SVOOC 不支持伪插拔）";
+        ? "充电器限流降档时自动模拟重插以恢复功率，本机仅支持 UFCS"
+        : "本机暂不支持伪插拔";
     }
     return ufcsTrCap
-      ? "仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
-      : "仅支持 UFCS 与 AP-SVOOC（本机无 UFCS 节点，暂不生效）";
+      ? "充电器限流降档时自动模拟重插以恢复功率，仅支持 UFCS 与 AP-SVOOC"
+      : "本机无 UFCS 节点，暂不生效";
   }
 
   // puc_stat = "calls patched kprobe_ok poisoned src desc_off skipped reason"

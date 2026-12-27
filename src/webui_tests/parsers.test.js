@@ -47,32 +47,32 @@ test("describeTimerReset covers all AP-VOOCPHY / ADSP / UFCS / VOOC_DISABLE capa
   // AP-VOOCPHY + UFCS + VOOC_DISABLE
   assert.match(
     P.describeTimerReset({ CAPS_AP_VOOCPHY: "1", CAPS_UFCS: "1", CAPS_VOOC_DISABLE: "1" }),
-    /UFCS \/ AP-SVOOC.*本机均支持/
+    /本机 UFCS \/ AP-SVOOC 均支持/
   );
   // AP-VOOCPHY + UFCS without VOOC_DISABLE
   assert.match(
     P.describeTimerReset({ CAPS_AP_VOOCPHY: "1", CAPS_UFCS: "1", CAPS_VOOC_DISABLE: "0" }),
-    /缺少 VOOC_DISABLE/
+    /本机仅支持 UFCS/
   );
   // AP-VOOCPHY + VOOC_DISABLE without UFCS
   assert.match(
     P.describeTimerReset({ CAPS_AP_VOOCPHY: "1", CAPS_UFCS: "0", CAPS_VOOC_DISABLE: "1" }),
-    /仅 AP-SVOOC 生效/
+    /本机仅支持 AP-SVOOC/
   );
   // AP-VOOCPHY without UFCS and without VOOC_DISABLE
   assert.match(
     P.describeTimerReset({ CAPS_AP_VOOCPHY: "1", CAPS_UFCS: "0", CAPS_VOOC_DISABLE: "0" }),
-    /本机暂不支持/
+    /暂不支持/
   );
   // Qualcomm ADSP (e.g. RMX3888 / PJZ110) with UFCS
   assert.match(
     P.describeTimerReset({ CAPS_ADSP_VOOC_ASSIST: "1", CAPS_UFCS: "1" }),
-    /仅 UFCS 生效.*高通 ADSP 机型 SVOOC 不支持/
+    /本机仅支持 UFCS/
   );
   // Qualcomm ADSP without UFCS
   assert.match(
     P.describeTimerReset({ CAPS_ADSP_VOOC_ASSIST: "1", CAPS_UFCS: "0" }),
-    /本机暂不支持.*无 UFCS 节点/
+    /本机暂不支持/
   );
   // Fallback (unknown/browser preview)
   assert.match(P.describeTimerReset({}), /仅支持 UFCS 与 AP-SVOOC/);

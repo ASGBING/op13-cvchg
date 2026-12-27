@@ -309,7 +309,7 @@
     ]));
     var note = document.createElement("div");
     note.className = "adv-note";
-    note.textContent = "说明：MOS/输入路径阻抗包含线缆、接口与电路路径损耗，已过滤 iin < 1800mA 起步噪声并取中位数，不等于纯数据线电阻。";
+    note.textContent = "说明：路径阻抗包含数据线、接口和主板电路损耗（已自动剔除低电流起步阶段），不等于纯数据线电阻。";
     frag.appendChild(note);
 
     body.replaceChildren(frag);

@@ -250,10 +250,10 @@
               </svg>
             </span>
             <span class="menu-text">
-              <span class="menu-label">仅清强控节点/MMI</span>
+              <span class="menu-label">清理充电控制状态</span>
               <span class="menu-sub" id="clearNodesHint" hidden>充电中请先停止接管</span>
             </span>
-            <span class="menu-meta">释放覆盖</span>
+            <span class="menu-meta">交还原厂</span>
             <span class="menu-chevron">›</span>
           </button>
           <div class="list-sep"></div>
@@ -298,7 +298,7 @@
                 <span class="switch-title">SVOOC 协议</span>
                 <span class="mini-tag gray" id="voocNodePill">—</span>
               </div>
-              <div class="switch-desc" id="voocDesc">开启后默认启用 SVOOC 充电加速（AP 去阶梯恒压 / ADSP 温控与 49.5°C 温区）</div>
+              <div class="switch-desc" id="voocDesc">开启后自动启用 SVOOC 恒压加速与 49.5°C 温控</div>
             </div>
             <button class="coui-switch-btn on" id="voocSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -320,7 +320,7 @@
                 <span class="switch-title">PPS 55W 运行期解锁</span>
                 <span class="mini-tag gray" id="pps55wPill">—</span>
               </div>
-              <div class="switch-desc" id="pps55wDesc">免刷 DTBO 对齐原厂 55W 电芯过流红线（保留过流保护，3A 线自动守 33W；状态栏可能仍显示 33W）</div>
+              <div class="switch-desc" id="pps55wDesc">免刷 DTBO 解锁 55W PPS</div>
             </div>
             <button class="coui-switch-btn" id="pps55wSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -329,7 +329,7 @@
         <div class="section-label">温控与高温保护</div>
         <section class="coui-card list-card">
           <label class="field-row" for="inThermalTarget">
-            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub" id="thermalTargetSub">30 – 49.5 °C · PI 闭环稳态目标</span></span>
+            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub" id="thermalTargetSub">30 – 49.5 °C · 充电时尽量维持在此温度附近</span></span>
             <span class="field-input"><input id="inThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
@@ -344,7 +344,7 @@
                 <span class="switch-title">夜间温控</span>
                 <span class="mini-tag gray" id="nightThermalPill">已关闭</span>
               </div>
-              <div class="switch-desc">开启后仅在夜间时段切换目标平衡温度，其余保护护栏不变（支持跨午夜，起止须不同，需系统时区已就绪）</div>
+              <div class="switch-desc">夜间自动切换到夜间目标温度，其他安全保护不变（支持跨零点，起止时间不能相同）</div>
             </div>
             <button class="coui-switch-btn" id="nightThermalSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -360,7 +360,7 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inNightThermalTarget">
-            <span class="field-text"><span class="field-title">夜间目标温度</span><span class="field-sub" id="nightThermalTargetSub">30 – 49.5 °C · 夜间闭环稳态目标</span></span>
+            <span class="field-text"><span class="field-title">夜间目标温度</span><span class="field-sub" id="nightThermalTargetSub">30 – 49.5 °C · 夜间充电维持的目标温度</span></span>
             <span class="field-input"><input id="inNightThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
@@ -410,12 +410,12 @@
           <div class="switch-row" style="flex-direction:column;align-items:stretch;gap:10px;">
             <div class="switch-text">
               <div class="switch-title-line">
-                <span class="switch-title">电池串联拓扑 CELL_SERIES</span>
+                <span class="switch-title">电池电芯类型 CELL_SERIES</span>
                 <span class="mini-tag gray" id="cellSeriesPill">—</span>
               </div>
-              <div class="switch-desc">默认按机型 Profile / 设备树自动探测；仅当未收录机型误判 1S/2S 时手动指定</div>
+              <div class="switch-desc">默认自动识别单/双电芯，仅在识别有误时手动指定</div>
             </div>
-            <div class="log-filters" id="cellSeriesGroup" role="radiogroup" aria-label="电池串联拓扑" style="margin-bottom:0;">
+            <div class="log-filters" id="cellSeriesGroup" role="radiogroup" aria-label="电池电芯类型" style="margin-bottom:0;">
               <button class="chip-btn active" type="button" data-cell-series="0" role="radio" aria-checked="true">自动探测</button>
               <button class="chip-btn" type="button" data-cell-series="1" role="radio" aria-checked="false">1S 单电芯</button>
               <button class="chip-btn" type="button" data-cell-series="2" role="radio" aria-checked="false">2S 双电芯</button>
@@ -431,7 +431,7 @@
                 <span class="switch-title">壳温注入</span>
                 <span class="mini-tag gray" id="shellInjectPill">—</span>
               </div>
-              <div class="switch-desc">默认开启并按温度门控（UFCS/PPS ≥37°C · SVOOC ≥33°C 自动写入，低温保持原厂壳温）</div>
+              <div class="switch-desc">达到一定温度后才介入（UFCS/PPS ≥37°C、SVOOC ≥33°C），低温时保持原厂壳温</div>
             </div>
             <button class="coui-switch-btn on" id="shellInjectSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -455,7 +455,7 @@
           <div class="switch-row">
             <div class="switch-text">
               <div class="switch-title">Timer Reset 伪插拔</div>
-              <div class="switch-desc" id="timerResetDesc">仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底</div>
+              <div class="switch-desc" id="timerResetDesc">充电器限流降档时自动模拟重插以恢复功率，支持 UFCS 与 AP-SVOOC</div>
             </div>
             <button class="coui-switch-btn on" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -552,7 +552,7 @@
                 <span class="switch-title">满充判定拦截</span>
                 <span class="mini-tag gray" id="fullHookNodePill">—</span>
               </div>
-              <div class="switch-desc">覆盖 UFCS / PPS / SVOOC(AP) 接管期满充判定拦截</div>
+              <div class="switch-desc">防止快充接管期间被系统提前判定充满而断充（支持 UFCS / PPS / AP-SVOOC）</div>
             </div>
             <button class="coui-switch-btn on" id="fullHookSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -570,7 +570,7 @@
           <div class="switch-row">
             <div class="switch-text">
               <div class="switch-title">重置阶梯钩子</div>
-              <div class="switch-desc" id="ladderResetHint">校验失败停止改写后点此清除，重插充电器生效</div>
+              <div class="switch-desc" id="ladderResetHint">若阶梯改写因校验异常自动停用，点此重置并重插充电器恢复</div>
             </div>
             <button class="coui-pill-btn" id="ladderResetBtn" type="button">重置</button>
           </div>
@@ -594,7 +594,7 @@
             <div class="list-sep"></div>
             <label class="field-row" for="inKd"><span class="field-text"><span class="field-title">微分增益 KD</span><span class="field-sub">0 – 100</span></span><span class="field-input"><input id="inKd" type="number" inputmode="numeric" step="1" min="0" max="100"></span></label>
             <div class="list-sep"></div>
-            <label class="field-row" for="inTermCurr"><span class="field-text"><span class="field-title">截止电流 TERM_CURR</span><span class="field-sub">100 – 3000 mA · 11V 总线口径（1S 约等效 2× 电芯电流）</span></span><span class="field-input"><input id="inTermCurr" type="number" inputmode="numeric" step="50" min="100" max="3000"><em>mA</em></span></label>
+            <label class="field-row" for="inTermCurr"><span class="field-text"><span class="field-title">截止电流 TERM_CURR</span><span class="field-sub">100 – 3000 mA · 按充电线侧电流计算（单电芯约等于 2 倍电池电流）</span></span><span class="field-input"><input id="inTermCurr" type="number" inputmode="numeric" step="50" min="100" max="3000"><em>mA</em></span></label>
             <div class="list-sep"></div>
             <label class="field-row" for="inTermSoc"><span class="field-text"><span class="field-title">截止电量 TERM_SOC</span><span class="field-sub">90 – 100%</span></span><span class="field-input"><input id="inTermSoc" type="number" inputmode="numeric" step="1" min="90" max="100"><em>%</em></span></label>
             <div class="list-sep"></div>
@@ -674,8 +674,8 @@
             <div class="kv-cell"><span>满充判定拦截</span><b id="fullHookState">—</b></div>
             <div class="kv-cell"><span>WARM 温区抬升</span><b id="warmState">—</b></div>
             <div class="kv-cell"><span>UFCS PDO 自愈</span><b id="pdoState">—</b></div>
-            <div class="kv-cell kv-span"><span>硬件安全护栏 (T_FG / 壳温门控)</span><b id="guardState">—</b></div>
-            <div class="kv-cell kv-span"><span>关机电压解容 (Mode A1)</span><b id="uvDiagState">—</b></div>
+            <div class="kv-cell kv-span"><span>硬件温度保护（电量计 / 壳温）</span><b id="guardState">—</b></div>
+            <div class="kv-cell kv-span"><span>关机电压解容</span><b id="uvDiagState">—</b></div>
           </div>
         </section>
 
@@ -799,7 +799,7 @@
 
         <div class="kv-grid csv-kpi-grid" id="csvDetailGrid"></div>
 
-        <p class="csv-detail-note">注：充入容量与能量基于采样间隔梯形积分（自动跳过 &gt;60s 异常间隔），等效容量需满足 ≥20 采样且 ΔSOC ≥ 20%，受后台负载及库仑计误差影响仅供参考。</p>
+        <p class="csv-detail-note">注：充入容量与能量根据采样记录估算（自动跳过超 60 秒断档），电量变化 ≥20% 时才估算等效容量，受后台耗电与统计误差影响仅供参考。</p>
       </div>
 
       <div class="sheet-actions">
@@ -947,15 +947,15 @@
   </div>
 
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script defer src="js/constants.js?v=113"></script>
-  <script defer src="js/parsers.js?v=113"></script>
-  <script defer src="js/state.js?v=113"></script>
-  <script defer src="js/bridge.js?v=113"></script>
-  <script defer src="js/ui.js?v=113"></script>
-  <script defer src="js/csv.js?v=113"></script>
-  <script defer src="js/adv.js?v=113"></script>
-  <script defer src="js/tuning.js?v=113"></script>
-  <script defer src="js/status.js?v=113"></script>
-  <script defer src="js/main.js?v=113"></script>
+  <script defer src="js/constants.js?v=114"></script>
+  <script defer src="js/parsers.js?v=114"></script>
+  <script defer src="js/state.js?v=114"></script>
+  <script defer src="js/bridge.js?v=114"></script>
+  <script defer src="js/ui.js?v=114"></script>
+  <script defer src="js/csv.js?v=114"></script>
+  <script defer src="js/adv.js?v=114"></script>
+  <script defer src="js/tuning.js?v=114"></script>
+  <script defer src="js/status.js?v=114"></script>
+  <script defer src="js/main.js?v=114"></script>
 </body>
 </html>

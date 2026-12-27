@@ -244,7 +244,7 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
     CAPS_VOOC_DISABLE: "1"
   });
   assert.equal(byId.get("phaseText").textContent, "ADSP 温控解限");
-  assert.match(byId.get("timerResetDesc").textContent, /仅 UFCS 生效.*高通 ADSP 机型 SVOOC 不支持/);
+  assert.match(byId.get("timerResetDesc").textContent, /本机仅支持 UFCS/);
   assert.equal(win.CVCHG.tuning.isFormDirty(), false);
 
   win.CVCHG.status.renderStatus({
@@ -261,7 +261,7 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
     CAPS_ADSP_VOOC_ASSIST: "0",
     CAPS_VOOC_DISABLE: "1"
   });
-  assert.match(byId.get("timerResetDesc").textContent, /UFCS \/ AP-SVOOC.*本机均支持/);
+  assert.match(byId.get("timerResetDesc").textContent, /本机 UFCS \/ AP-SVOOC 均支持/);
 
   // Functional smoke: Mode A1 card states (unsupported -> conflict -> active + dirty tracking)
   win.CVCHG.status.renderStatus({

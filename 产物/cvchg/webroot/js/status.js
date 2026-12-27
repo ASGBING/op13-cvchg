@@ -376,11 +376,11 @@
       !voocDisCap
         ? "当前设备缺少 VOOC_DISABLE 节点，由原厂托管"
         : (svCvBypassed
-            ? "SVOOC 协议已开启（配置文件 SVOOC_CV_ENABLE=0 手动旁路加速）"
+            ? "已在配置中关闭 SVOOC 加速"
             : (apVphyCap
-                ? "AP VOOCPHY 架构：开启后默认启用 100mA 去阶梯恒压加速与 49.5°C 温区"
+                ? "开启后自动启用 SVOOC 恒压加速与 49.5°C 温控"
                 : (adspAssistCap
-                    ? "高通 ADSP 架构：开启后默认启用 VOOC_CURR 闭环温控与 49.5°C 温区（保留原厂电芯阶梯）"
+                    ? "开启后自动启用 SVOOC 闭环温控与 49.5°C 温区"
                     : "控制 SVOOC 协议开关")))
     );
     U.setText("ppsDesc", ppsDisCap ? "控制 PPS 协议开关（默认接管恒压与闭环温控）" : "当前设备缺少 PPS_DISABLE 节点，由原厂托管");
@@ -423,14 +423,7 @@
       var p55Sw = $("pps55wSwitch");
       if (p55Sw) p55Sw.disabled = !ctx.hookLoaded && !p55CfgOn;
       var p55St = P.parsePpsUnlockStat(d);
-      var p55TgtMa = P.num(d.POLICY_PPS_IBAT_TARGET_MA, d.CELL_SERIES === "1" ? 11400 : 6400);
-      var p55CpMa = P.num(d.POLICY_PPS_CP_MAX_MA, 0);
-      U.setText(
-        "pps55wDesc",
-        "免刷 DTBO 对齐 55W 电芯过流红线（" + (p55TgtMa / 1000).toFixed(1) + "A OCP" +
-          (p55CpMa > 0 ? (" · CP 通路 " + (p55CpMa / 1000).toFixed(1) + "A") : "") +
-          "，3A 线自动守 33W；状态栏可能仍显示 33W）"
-      );
+      U.setText("pps55wDesc", "免刷 DTBO 解锁 55W PPS");
       var p55Pill = $("pps55wPill");
       if (p55Pill) {
         p55Pill.className = "mini-tag";
@@ -439,10 +432,10 @@
           p55Pill.textContent = "内核未加载";
         } else if (p55St.valid && p55St.canary) {
           p55Pill.classList.add("red");
-          p55Pill.textContent = "金丝雀熔断(守33W)";
+          p55Pill.textContent = "保护触发(回退33W)";
         } else if (p55St.valid && !p55St.scanOk) {
           p55Pill.classList.add("amber");
-          p55Pill.textContent = "指纹未匹配";
+          p55Pill.textContent = "内核暂不兼容";
         } else if (p55St.valid && p55St.active) {
           p55Pill.classList.add("green");
           p55Pill.textContent = "已生效 " + (p55St.curMa / 1000).toFixed(1) + "A";
@@ -994,14 +987,14 @@
         U.toast("充电中请先停止接管");
         return;
       }
-      U.openModal("仅清强控节点 / MMI", "会清空 FV_MAX/CHG_DISABLE 等强制写入节点并释放控制（仅在非充电接管期可用），确定继续？", function () {
+      U.openModal("清理充电控制状态", "会清除模块写入的充电控制状态并交还原厂（仅在未接管充电时可用），确定继续？", function () {
         B.enqueueMutation(async function () {
           U.setBusy(true);
           B.bumpMutationGen();
           try {
             var res = await B.execAsync(B.sh("clear_forces"));
             var kv = P.parseKV(res.out);
-            U.toast(P.isCmdOk(res, kv) ? "已清空强控节点" : P.formatCmdError(res, kv, "清理失败", state.status));
+            U.toast(P.isCmdOk(res, kv) ? "已清理充电控制状态" : P.formatCmdError(res, kv, "清理失败", state.status));
           } finally {
             U.setBusy(false);
             await loadStatus(true);
