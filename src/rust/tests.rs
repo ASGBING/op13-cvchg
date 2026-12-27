@@ -11478,7 +11478,7 @@ fn test_uv_policy_derivation_all_silicon_tiers_and_cache_roundtrip() {
     use crate::uv_unlock::policy::{derive_uv_policy, DtDdrcSummary};
 
     // Non-DDRC (graphite / tablet) fails closed
-    assert_eq!(derive_uv_policy(DtDdrcSummary::default()), None);
+    assert_eq!(derive_uv_policy(&DtDdrcSummary::default()), None);
 
     // All 5 audited OPlus silicon-carbon uv_thr tiers -> exact min_mv + conservative default_target
     let cases = [
@@ -11487,6 +11487,7 @@ fn test_uv_policy_derivation_all_silicon_tiers_and_cache_roundtrip() {
         (2750, 2750, 2900, 2750, 2900, 2750), // OP15 / Ace 6 / 15T
         (2800, 3000, 3060, 2800, 3060, 2800), // OP13
         (3000, 3000, 3060, 2800, 3060, 3000), // Early Si-C (GT7 Pro / Ace 5 Pro / Find X8)
+        (3100, 3100, 3200, 3100, 3200, 3100), // P3-2: uv_thr > 3000 stays anchored to uv_thr
     ];
     for (uv, f0, f1, exp_min, exp_max, exp_def) in cases {
         let sum = DtDdrcSummary {
@@ -11494,10 +11495,11 @@ fn test_uv_policy_derivation_all_silicon_tiers_and_cache_roundtrip() {
             uv_thr_mv: Some(CellMv(uv)),
             fresh_vbat0_mv: Some(CellMv(f0)),
             fresh_vbat1_mv: Some(CellMv(f1)),
+            ddrc_rel: "soc/oplus,mms_gauge/ddrc_strategy".to_string(),
         };
         let line = sum.to_cache_line();
-        assert_eq!(DtDdrcSummary::from_cache_line(&line), Some(sum));
-        let pol = derive_uv_policy(sum).expect("valid silicon-carbon tier");
+        assert_eq!(DtDdrcSummary::from_cache_line(&line), Some(sum.clone()));
+        let pol = derive_uv_policy(&sum).expect("valid silicon-carbon tier");
         assert_eq!(pol.min_mv, CellMv(exp_min), "uv={}", uv);
         assert_eq!(pol.max_mv, CellMv(exp_max), "uv={}", uv);
         assert_eq!(pol.default_target, CellMv(exp_def), "uv={}", uv);
@@ -11850,6 +11852,7 @@ fn test_uv_conflict_with_uvctl_blocks_writes_and_protects_uninstall() {
             target_mv: 0,
             no_super_ps: true,
         },
+        CellSeries::S2,
         &stop,
     );
     let uninst = crate::uv_unlock::cleanup_on_uninstall(&env);
@@ -11919,4 +11922,257 @@ fn test_uv_low_vbat_plug_in_and_non_ddrc_fail_closed() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_uv_audit_p1_p2_p3_fixes_complete_regression() {
+    use crate::uv_unlock::dt::probe_dt_spec;
+    use crate::uv_unlock::policy::{
+        decide_uv_hw, is_binder_parcel_ok, parse_shutdown_status, UvCapState, UvConfig,
+        UvDecisionError, UvObs, UvPolicy, UvVotableSnap,
+    };
+    use crate::uv_unlock::{
+        cleanup_on_uninstall, probe_ddrc_summary, read_live_vbat_mv, VOT_GAUGE_SHUTDOWN,
+    };
+
+    // ---- P1-1: Strict Android `service call` Parcel EX_NONE (00000000) parser ----
+    assert!(is_binder_parcel_ok(
+        "Result: Parcel(\t 0x00000000: 00000000 00000004 00720074 00650075 '........t.r.u.e.' 0x00000010: 00000000 )"
+    ));
+    assert!(is_binder_parcel_ok("Result: Parcel(00000000    '....')"));
+    // UTF-16LE SecurityException MUST be rejected (EX_SECURITY = ffffffff, ASCII preview has dots)
+    assert!(!is_binder_parcel_ok(
+        "Result: Parcel(\n  0x00000000: ffffffff 00000011 00650053 00750063 '....S.e.c.u.r.i.t.y.E.x.c.e.p.t.i.o.n.'\n)"
+    ));
+    assert!(!is_binder_parcel_ok(
+        "Result: Parcel(  0x00000000: fffffffd 00000000 '........')"
+    ));
+    assert!(!is_binder_parcel_ok("Result: Parcel()"));
+    assert!(!is_binder_parcel_ok("Result: Parcel(NULL)"));
+    assert!(!is_binder_parcel_ok("Result: Parcel(Error: -1)"));
+    assert!(!is_binder_parcel_ok(
+        "Transaction too large\nResult: Parcel(00000000    '....')"
+    ));
+    assert!(!is_binder_parcel_ok(""));
+
+    // ---- P2-4a: `obs.vbat_now == None` fails closed on raise & disable ----
+    let pol = UvPolicy {
+        uv_thr: CellMv(2800),
+        fresh_vbat0: CellMv(3000),
+        fresh_vbat1: CellMv(3060),
+        min_mv: CellMv(2800),
+        max_mv: CellMv(3060),
+        default_target: CellMv(2800),
+    };
+    // ---- P2-4b: parse_shutdown_status aggregates ALL en=1 non-force voters (e.g. 3rd AGING_VOTER) ----
+    let st3 = parse_shutdown_status(
+        "GAUGE_SHUTDOWN_VOLTAGE: SPEC_VOTER:\t\ten=1 v=2800\n\
+         GAUGE_SHUTDOWN_VOLTAGE: DEEP_COUNT_VOTER:\ten=1 v=3200\n\
+         GAUGE_SHUTDOWN_VOLTAGE: AGING_SHUTDOWN_VOTER:\ten=1 v=3350\n\
+         GAUGE_SHUTDOWN_VOLTAGE: DEBUG_FORCE_CLIENT:\ten=1 v=2800\n\
+         GAUGE_SHUTDOWN_VOLTAGE: effective=DEBUG_FORCE_CLIENT type=Max v=2800\n",
+    );
+    let snap3 = UvVotableSnap {
+        exists: true,
+        force_active: true,
+        force_val: 2800,
+        status: st3,
+    };
+    assert_eq!(snap3.vendor_shutdown_mv(), Some(CellMv(3350)));
+
+    let obs_no_vbat = UvObs {
+        gauge_shutdown: snap3,
+        target_shutdown_exists: true,
+        target_shutdown_forced: true,
+        vbat_now: None,
+        vbat_uv: None,
+        orig_vbat0_dt: None,
+        policy_applied: false,
+    };
+    let err_no_vbat_dis = decide_uv_hw(
+        UvCapState::Ready(pol),
+        UvConfig {
+            enable: false,
+            target_mv: 0,
+            no_super_ps: true,
+        },
+        &obs_no_vbat,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_no_vbat_dis.code(), "uv_voltage_unavailable");
+    assert!(matches!(
+        err_no_vbat_dis,
+        UvDecisionError::VoltageUnavailable {
+            target_mv: CellMv(3350)
+        }
+    ));
+    let err_no_vbat_raise = decide_uv_hw(
+        UvCapState::Ready(pol),
+        UvConfig {
+            enable: true,
+            target_mv: 2950,
+            no_super_ps: false,
+        },
+        &obs_no_vbat,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_no_vbat_raise.code(), "uv_voltage_unavailable");
+    // Explicit allow_low_volt overrides
+    assert!(decide_uv_hw(
+        UvCapState::Ready(pol),
+        UvConfig {
+            enable: false,
+            target_mv: 0,
+            no_super_ps: true,
+        },
+        &obs_no_vbat,
+        true,
+    )
+    .is_ok());
+
+    // ---- P2-4c: 2S pack 5100mV (deep-discharged 2550mV/cell) is halved, NOT mistaken for 5100mV single cell ----
+    let (base_v, env_v) = make_temp_env("uv_audit_2s_pack");
+    fs::write(env_v.ps_batt_dir.join("voltage_now"), "5100000\n").unwrap();
+    assert_eq!(
+        read_live_vbat_mv(&env_v, CellSeries::S2, None),
+        Some(CellMv(2550))
+    );
+    // On 1S, 5100mV is out-of-range for single cell -> falls back to battery_log (4420mV)
+    assert_eq!(
+        read_live_vbat_mv(&env_v, CellSeries::S1, Some(4420)),
+        Some(CellMv(4420))
+    );
+    let _ = fs::remove_dir_all(&base_v);
+
+    // ---- P1-3: Atomic multi-key set_conf (no partial THERMAL_TARGET write on UV failure) ----
+    let (base_tx, env_tx) = make_temp_env("uv_audit_tx");
+    install_op13_ddrc_fixture(&env_tx);
+    let (rc_en, _) = dispatch_webui(
+        &env_tx,
+        &[
+            "set_conf".into(),
+            "UV_UNLOCK_ENABLE=1".into(),
+            "UV_TARGET_MV=2800".into(),
+            "UV_NO_SUPER_PS=0".into(),
+        ],
+    );
+    assert_eq!(rc_en, 0);
+    // Simulate deep-discharged 2S pack 5100mV (2550mV/cell < 3250mV): mixed batch MUST roll back ALL keys!
+    fs::write(env_tx.ps_batt_dir.join("voltage_now"), "5100000\n").unwrap();
+    let (rc_mix, out_mix) = dispatch_webui(
+        &env_tx,
+        &[
+            "set_conf".into(),
+            "THERMAL_TARGET=420".into(),
+            "UV_UNLOCK_ENABLE=0".into(),
+        ],
+    );
+    assert_eq!(rc_mix, 1);
+    assert!(out_mix.contains("CODE=uv_low_voltage"), "got: {}", out_mix);
+    let cfg_after_fail = load_config_and_policy(&env_tx).0;
+    assert_eq!(
+        cfg_after_fail.thermal_target, 450,
+        "failed UV batch must NOT partially persist THERMAL_TARGET"
+    );
+    assert_eq!(cfg_after_fail.uv_unlock_enable, 1);
+
+    // ---- P1-2: Cached ddrc_rel O(1) fallback when GAUGE_SHUTDOWN_VOLTAGE/status lacks voter lines ----
+    fs::write(env_tx.vot_dir.join(VOT_GAUGE_SHUTDOWN).join("status"), "").unwrap();
+    let (rc_st, st_out) = dispatch_webui(&env_tx, &["status".into()]);
+    assert_eq!(rc_st, 0);
+    assert!(
+        st_out.contains("UV_ORIG_VBAT0_MV=3200\n"),
+        "expected cached-dir O(1) fallback orig_vbat0=3200, got:\n{}",
+        st_out
+    );
+    let _ = fs::remove_dir_all(&base_tx);
+
+    // ---- P2-5: Early-boot ambiguous battery_type must NOT negative-cache `has_ddrc=0` ----
+    let (base_amb, env_amb) = make_temp_env("uv_audit_amb");
+    install_op13_ddrc_fixture(&env_amb);
+    // Add a second battery_type child under soc/oplus,mms_gauge and remove battery_type sysfs
+    let sil2 = env_amb.dt_root.join("soc/oplus,mms_gauge/silicon_p_880/ddrc_strategy");
+    fs::create_dir_all(sil2.join("strategy_ratio_range_min")).unwrap();
+    let _ = fs::remove_file(env_amb.batt_dir.join("battery_type"));
+    let _ = fs::remove_file(env_amb.dt_ddrc_cache_file());
+    let sum_early = probe_ddrc_summary(&env_amb);
+    assert!(!sum_early.has_ddrc);
+    assert!(
+        !env_amb.dt_ddrc_cache_file().exists(),
+        "transient early-boot battery_type absence must NOT write negative cache"
+    );
+    // Once battery_type appears, next probe immediately succeeds
+    fs::write(env_amb.batt_dir.join("battery_type"), "silicon_p_770\n").unwrap();
+    let sum_ready = probe_ddrc_summary(&env_amb);
+    assert!(sum_ready.has_ddrc);
+    assert_eq!(sum_ready.uv_thr_mv, Some(CellMv(2800)));
+    let _ = fs::remove_dir_all(&base_amb);
+
+    // ---- P2-6a: Conflict uninstall must NOT touch policy_xml owned by standalone uvctl ----
+    let (base_cf, env_cf) = make_temp_env("uv_audit_conflict_policy");
+    install_op13_ddrc_fixture(&env_cf);
+    fs::create_dir_all(env_cf.modules_root.join("uvctl")).unwrap();
+    fs::write(&env_cf.policy_xml, "<policy>uvctl_owned</policy>\n").unwrap();
+    fs::write(
+        env_cf.uv_policy_state_file(),
+        "POLICY_ORIG=absent\nPOLICY_APPLIED=1\nPOLICY_WARN=\n",
+    )
+    .unwrap();
+    let _ = cleanup_on_uninstall(&env_cf);
+    assert!(
+        env_cf.policy_xml.is_file(),
+        "conflict uninstall must NOT delete policy_xml when uvctl is active"
+    );
+    let _ = fs::remove_dir_all(&base_cf);
+
+    // ---- P2-6b: Migrated `UV_UNLOCK_ENABLE=1` on non-DDRC must NOT block saving unrelated keys ----
+    let (base_mig, env_mig) = make_temp_env("uv_audit_migrated_noddr");
+    let gsd = env_mig.vot_dir.join(VOT_GAUGE_SHUTDOWN);
+    fs::create_dir_all(&gsd).unwrap();
+    fs::write(gsd.join("force_active"), "0\n").unwrap();
+    fs::write(gsd.join("force_val"), "0\n").unwrap();
+    // Simulate migrated conf with UV_UNLOCK_ENABLE=1 on a graphite (non-DDRC) phone
+    let mut conf_txt = fs::read_to_string(&env_mig.conf_path).unwrap();
+    conf_txt.push_str("\nUV_UNLOCK_ENABLE=1\n");
+    fs::write(&env_mig.conf_path, conf_txt).unwrap();
+    let _ = fs::remove_file(env_mig.dt_ddrc_cache_file());
+    let (rc_th, out_th) = dispatch_webui(&env_mig, &["set_conf".into(), "THERMAL_TARGET=420".into()]);
+    assert_eq!(
+        rc_th, 0,
+        "migrated UV_UNLOCK_ENABLE=1 on non-DDRC must NOT block saving THERMAL_TARGET: {}",
+        out_th
+    );
+    assert_eq!(load_config_and_policy(&env_mig).0.thermal_target, 420);
+    // Explicitly touching UV_UNLOCK_ENABLE=1 still fails closed
+    let (rc_uv, out_uv) =
+        dispatch_webui(&env_mig, &["set_conf".into(), "UV_UNLOCK_ENABLE=1".into()]);
+    assert_eq!(rc_uv, 1);
+    assert!(out_uv.contains("CODE=uv_unsupported_device"));
+    let _ = fs::remove_dir_all(&base_mig);
+
+    // ---- P3-1: Fast-path skips placeholder `soc/oplus,mms_gauge` without ddrc_strategy & rejects traversal ----
+    let (base_p3, env_p3) = make_temp_env("uv_audit_p3_dt");
+    // Empty placeholder at soc/oplus,mms_gauge (no ddrc_strategy inside)
+    fs::create_dir_all(env_p3.dt_root.join("soc/oplus,mms_gauge")).unwrap();
+    // Real ddrc_strategy at top-level oplus,mms_gauge
+    let real_g = env_p3.dt_root.join("oplus,mms_gauge");
+    let real_ddrc = real_g.join("ddrc_strategy");
+    fs::create_dir_all(real_ddrc.join("strategy_ratio_range_min")).unwrap();
+    fs::write(real_g.join("deep_spec,uv_thr"), uv_be_u32s(&[2750])).unwrap();
+    fs::write(real_ddrc.join("oplus,ratio_range"), uv_be_u32s(&[20, 30, 50, 70, 90])).unwrap();
+    fs::write(real_ddrc.join("oplus,temp_range"), uv_be_i32s(&[-50, 100, 350])).unwrap();
+    fs::write(
+        real_ddrc.join("strategy_ratio_range_min/strategy_temp_normal"),
+        uv_be_rows(&[(0, 2750, 2900, 0)]),
+    )
+    .unwrap();
+    let spec_p3 = probe_dt_spec(&env_p3.dt_root, None).expect("must skip empty placeholder");
+    assert_eq!(spec_p3.uv_thr_mv, Some(CellMv(2750)));
+    assert!(
+        probe_dt_spec(&env_p3.dt_root, Some("../escape")).is_err(),
+        "path traversal in battery_type must be rejected"
+    );
+    let _ = fs::remove_dir_all(&base_p3);
 }

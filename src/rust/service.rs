@@ -1111,7 +1111,8 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     if let Some(warn) = cfg0.above_device_fv_warning(&policy0) {
         append_log(&log_path, &warn);
     }
-    let uv_boot_msg = crate::uv_unlock::sync_on_boot(&env, cfg0.uv_config(), &SVC_STOP);
+    let uv_boot_msg =
+        crate::uv_unlock::sync_on_boot(&env, cfg0.uv_config(), policy0.cell_series, &SVC_STOP);
     if uv_boot_msg != "disabled" {
         append_log(&log_path, &format!("uv_unlock boot sync: {}", uv_boot_msg));
     }

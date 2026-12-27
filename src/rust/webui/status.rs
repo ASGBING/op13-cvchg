@@ -11,7 +11,7 @@ use crate::control::{
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::{cap_for_proto, ProtoCapReq};
 use crate::sys::{
-    cvchg_loaded, find_module_pids_fast, ht_hold_is_active, parse_i64_strict, parse_kernel_bool,
+    find_module_pids_fast, ht_hold_is_active, parse_i64_strict, parse_kernel_bool,
     parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
     read_num_val, read_trimmed, shell_temp_inject_active, SysEnv, MODULE_VERSION,
 };
@@ -136,7 +136,12 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let mod_dis = u8::from(env.mod_dir.join("disable").is_file());
     let pids = find_module_pids_fast(env);
 
-    let hook_ld = u8::from(cvchg_loaded(env));
+    let proc_modules = read_full(&env.proc_modules);
+    let hook_ld = u8::from(
+        proc_modules
+            .as_deref()
+            .is_some_and(|s| s.lines().any(|l| l.starts_with("cvchg "))),
+    );
     let ko_last_err = read_trimmed(&env.ko_last_err_file()).unwrap_or_default();
     let read_hook = |name: &str| -> u8 {
         u8::from(parse_kernel_bool(
@@ -694,7 +699,16 @@ pub fn cmd_status(env: &SysEnv) -> String {
     ));
     out.push_str(&format!("CAPS_SHELL_INJECT={}\n", sh_inj_ok));
     out.push_str(&format!("CAPS_PLC_BUCK={}\n", plc_buck_ok));
-    out.push_str(&crate::uv_unlock::emit_status_kv(env, cfg.uv_config()));
+    out.push_str(&crate::uv_unlock::emit_status_kv(
+        env,
+        crate::uv_unlock::UvStatusCtx {
+            cfg: cfg.uv_config(),
+            cell_series: policy.cell_series,
+            pre_uv_policy: policy.uv_policy,
+            proc_modules: proc_modules.as_deref(),
+            blog_vbat_mv: batt_opt.as_ref().map(|b| b.vbat_mv),
+        },
+    ));
     out
 }
 

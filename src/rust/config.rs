@@ -742,18 +742,10 @@ impl Config {
         if self.uv_no_super_ps > 1 {
             return err("invalid_value", "UV_NO_SUPER_PS");
         }
-        if self.uv_unlock_enable == 1 {
-            match policy.uv_policy {
-                Some(uv) => {
-                    if self.uv_target_mv != 0
-                        && !(uv.min_mv.0..=uv.max_mv.0).contains(&self.uv_target_mv)
-                    {
-                        return err("uv_target_out_of_range", "UV_TARGET_MV");
-                    }
-                }
-                None => return err("uv_unsupported_device", "UV_UNLOCK_ENABLE"),
-            }
-        } else if self.uv_target_mv != 0 {
+        // Validate numeric domain only (like `PPS_55W_UNLOCK`), so migrating a conf with
+        // `UV_UNLOCK_ENABLE=1` to a non-DDRC device never blocks saving unrelated charging keys;
+        // hardware support & conflict gates are enforced in `uv_unlock` whenever UV keys change.
+        if self.uv_target_mv != 0 {
             match policy.uv_policy {
                 Some(uv) => {
                     if !(uv.min_mv.0..=uv.max_mv.0).contains(&self.uv_target_mv) {

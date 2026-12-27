@@ -1808,7 +1808,7 @@ pub fn run_recon(env: &SysEnv) -> String {
     }
     out.push('\n');
 
-    out.push_str(&crate::uv_unlock::emit_recon_section(env));
+    out.push_str(&crate::uv_unlock::emit_recon_section(env, dev.cell_series));
 
     out.push_str("[KERNEL_HOOKS]\n");
     out.push_str(&format!("cvchg_loaded={}\n", u8::from(cvchg_loaded(env))));

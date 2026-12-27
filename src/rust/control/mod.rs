@@ -1055,7 +1055,7 @@ impl Controller {
     fn fetch_valid_batt(&self) -> Option<BatteryLog> {
         let b = read_battery_log(&self.env)?;
         if !is_valid_cell_vbat_mv(b.vbat_mv) {
-            log_line(&format!("ABNORMAL_VBAT vbat_mv={} (expected single-cell 2500..5200mV)", b.vbat_mv));
+            log_line(&format!("ABNORMAL_VBAT vbat_mv={} (expected single-cell 2350..5200mV)", b.vbat_mv));
             return None;
         }
         ((-200..=800).contains(&b.batt_temp)

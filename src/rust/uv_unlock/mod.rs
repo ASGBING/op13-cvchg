@@ -18,11 +18,11 @@ use crate::sys::{
     chmod_mode, find_cmd, parse_i64_strict, read_battery_log, read_full, read_trimmed,
     write_atomic, write_raw_line, DirLock, SysEnv,
 };
-use crate::units::CellMv;
+use crate::units::{CellMv, CellSeries};
 
 pub use policy::{
-    derive_uv_policy, DesiredUvHw, DtDdrcSummary, PolicyOrigState, UvCapState, UvConfig,
-    UvConflict, UvDecisionError, UvObs, UvPolicy, UvPolicyState, UvUnsupportedReason,
+    derive_uv_policy, is_binder_parcel_ok, DesiredUvHw, DtDdrcSummary, PolicyOrigState, UvCapState,
+    UvConfig, UvConflict, UvDecisionError, UvObs, UvPolicy, UvPolicyState, UvUnsupportedReason,
     UvVotableSnap,
 };
 
@@ -61,10 +61,17 @@ fn module_dir_is_active(modules_root: &Path, self_mod_dir: &Path, name: &str) ->
     !dir.join("disable").exists() && !dir.join("remove").exists()
 }
 
-/// Detect whether standalone `uvctl` or legacy `uv2800` is loaded or active.
-/// Fail-closed: when active, `cvchg` refuses to overwrite or clear shutdown votables.
-pub fn detect_conflict(env: &SysEnv) -> UvConflict {
-    if let Some(mods) = read_full(&env.proc_modules) {
+/// Detect conflict using an optional pre-read `/proc/modules` snapshot (avoids duplicate procfs reads).
+pub fn detect_conflict_with_modules(env: &SysEnv, proc_modules_text: Option<&str>) -> UvConflict {
+    let owned;
+    let mods_opt = match proc_modules_text {
+        Some(s) => Some(s),
+        None => {
+            owned = read_full(&env.proc_modules);
+            owned.as_deref()
+        }
+    };
+    if let Some(mods) = mods_opt {
         for line in mods.lines() {
             if line.starts_with("uvctl ") {
                 return UvConflict::Uvctl;
@@ -83,7 +90,15 @@ pub fn detect_conflict(env: &SysEnv) -> UvConflict {
     UvConflict::None
 }
 
+/// Detect whether standalone `uvctl` or legacy `uv2800` is loaded or active.
+/// Fail-closed: when active, `cvchg` refuses to overwrite or clear shutdown votables.
+pub fn detect_conflict(env: &SysEnv) -> UvConflict {
+    detect_conflict_with_modules(env, None)
+}
+
 /// Cached DTBO `ddrc_strategy` summary probe (zero recursive DT walks on hot WebUI polls).
+/// Never writes a negative cache (`has_ddrc=0`) when `batt_dir` is not ready yet or when
+/// multiple `<battery_type>` DT children exist while `battery_type` sysfs is absent.
 pub fn probe_ddrc_summary(env: &SysEnv) -> DtDdrcSummary {
     let cache = env.dt_ddrc_cache_file();
     if let Some(raw) = read_trimmed(&cache) {
@@ -94,38 +109,67 @@ pub fn probe_ddrc_summary(env: &SysEnv) -> DtDdrcSummary {
     if !env.dt_root.is_dir() {
         return DtDdrcSummary::default();
     }
+    let batt_ready = env.batt_dir.is_dir();
     let btype = read_trimmed(&env.batt_dir.join("battery_type"));
-    let summary = match dt::probe_dt_spec(&env.dt_root, btype.as_deref()) {
-        Ok(spec) => DtDdrcSummary {
-            has_ddrc: true,
-            uv_thr_mv: spec.uv_thr_mv,
-            fresh_vbat0_mv: Some(spec.fresh_vbat0_mv),
-            fresh_vbat1_mv: Some(spec.fresh_vbat1_mv),
-        },
-        Err(_) => DtDdrcSummary::default(),
-    };
-    let _ = write_atomic(&cache, &summary.to_cache_line(), 0o644, false);
-    summary
+    match dt::probe_dt_spec(&env.dt_root, btype.as_deref()) {
+        Ok(spec) => {
+            let ddrc_rel = spec
+                .ddrc_dir
+                .strip_prefix(&env.dt_root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let summary = DtDdrcSummary {
+                has_ddrc: true,
+                uv_thr_mv: spec.uv_thr_mv,
+                fresh_vbat0_mv: Some(spec.fresh_vbat0_mv),
+                fresh_vbat1_mv: Some(spec.fresh_vbat1_mv),
+                ddrc_rel,
+            };
+            let _ = write_atomic(&cache, &summary.to_cache_line(), 0o644, false);
+            summary
+        }
+        Err(err) => {
+            let summary = DtDdrcSummary::default();
+            if batt_ready && !err.is_transient() {
+                let _ = write_atomic(&cache, &summary.to_cache_line(), 0o644, false);
+            }
+            summary
+        }
+    }
 }
 
 /// Runtime DT-derived Mode A1 voltage policy (cached in `logs/.dt_ddrc`).
 pub fn probe_uv_policy(env: &SysEnv) -> Option<UvPolicy> {
-    derive_uv_policy(probe_ddrc_summary(env))
+    derive_uv_policy(&probe_ddrc_summary(env))
 }
 
-/// Resolve full Mode A1 capability state (`Conflict` > `NoVotable` > `NoDdrcTable` > `Ready`).
-pub fn resolve_uv_cap(env: &SysEnv) -> UvCapState {
-    let conflict = detect_conflict(env);
+/// Resolve full Mode A1 capability state reusing an optional pre-probed `UvPolicy` and
+/// single-read `/proc/modules` snapshot (zero duplicate I/O on hot WebUI polls).
+pub fn resolve_uv_cap_with(
+    env: &SysEnv,
+    pre_uv_policy: Option<Option<UvPolicy>>,
+    proc_modules_text: Option<&str>,
+) -> UvCapState {
+    let conflict = detect_conflict_with_modules(env, proc_modules_text);
     if conflict != UvConflict::None {
         return UvCapState::Conflict(conflict);
     }
     if !env.vot_dir.join(VOT_GAUGE_SHUTDOWN).is_dir() {
         return UvCapState::Unsupported(UvUnsupportedReason::NoVotable);
     }
-    match probe_uv_policy(env) {
+    let uv_pol = match pre_uv_policy {
+        Some(p) => p,
+        None => probe_uv_policy(env),
+    };
+    match uv_pol {
         Some(pol) => UvCapState::Ready(pol),
         None => UvCapState::Unsupported(UvUnsupportedReason::NoDdrcTable),
     }
+}
+
+/// Resolve full Mode A1 capability state (`Conflict` > `NoVotable` > `NoDdrcTable` > `Ready`).
+pub fn resolve_uv_cap(env: &SysEnv) -> UvCapState {
+    resolve_uv_cap_with(env, None, None)
 }
 
 fn load_policy_state(env: &SysEnv) -> UvPolicyState {
@@ -143,21 +187,34 @@ fn save_policy_state(env: &SysEnv, st: &UvPolicyState) {
     }
 }
 
-/// Read single-cell live battery voltage in mV (`power_supply/battery/voltage_now` -> `battery_log`).
-pub fn read_live_vbat_mv(env: &SysEnv) -> Option<CellMv> {
+/// Read single-cell live battery voltage in mV (`power_supply/battery/voltage_now` with strict
+/// single-cell `<= 4700mV` / 2S-pack disambiguation -> `battery_log.vbat_mv` fallback).
+pub fn read_live_vbat_mv(
+    env: &SysEnv,
+    cell_series: CellSeries,
+    cached_blog_vbat: Option<i64>,
+) -> Option<CellMv> {
     if let Some(raw) = read_trimmed(&env.ps_batt_dir.join("voltage_now"))
         .and_then(|s| parse_i64_strict(&s))
         .filter(|&v| v > 0)
     {
         let mv = if raw > 20_000 { raw / 1000 } else { raw };
-        let cell_mv = if mv >= 6000 { mv / 2 } else { mv };
-        if (2000..=5200).contains(&cell_mv) {
-            return Some(CellMv(cell_mv));
+        // Single-cell Li-ion/Si-C voltage is strictly <= 4700mV; a reading in 4701..=9400mV on 2S
+        // is pack voltage (e.g. deep-discharged 2550mV/cell = 5100mV pack) and must be halved.
+        let cell_mv = if mv <= 4700 {
+            Some(mv)
+        } else if cell_series == CellSeries::S2 && mv <= 9400 {
+            Some(mv / 2)
+        } else {
+            None
+        };
+        if let Some(v) = cell_mv.filter(|&v| (2000..=4700).contains(&v)) {
+            return Some(CellMv(v));
         }
     }
-    read_battery_log(env)
-        .map(|b| b.vbat_mv)
-        .filter(|&v| (2000..=5200).contains(&v))
+    cached_blog_vbat
+        .or_else(|| read_battery_log(env).map(|b| b.vbat_mv))
+        .filter(|&v| (2000..=4700).contains(&v))
         .map(CellMv)
 }
 
@@ -182,8 +239,16 @@ pub fn read_shutdown_votable(env: &SysEnv) -> UvVotableSnap {
     }
 }
 
-fn eval_live_ddrc(env: &SysEnv, spec_opt: Option<&dt::DtDdrcSpec>) -> Option<dt::DdrcEval> {
+fn eval_live_ddrc_cached_dir(env: &SysEnv) -> Option<CellMv> {
     if !env.dt_root.is_dir() {
+        return None;
+    }
+    let summary = probe_ddrc_summary(env);
+    if !summary.has_ddrc || summary.ddrc_rel.is_empty() {
+        return None;
+    }
+    let ddrc_dir = env.dt_root.join(&summary.ddrc_rel);
+    if !ddrc_dir.is_dir() {
         return None;
     }
     let common = env.common_dir();
@@ -195,36 +260,63 @@ fn eval_live_ddrc(env: &SysEnv, spec_opt: Option<&dt::DtDdrcSpec>) -> Option<dt:
         .and_then(|s| parse_i64_strict(&s))
         .unwrap_or(0);
     let temp_01c = read_trimmed(&env.ps_batt_dir.join("temp")).and_then(|s| parse_i64_strict(&s));
-    let input = dt::DdrcEvalInput {
-        counts,
-        cc,
-        cali,
-        temp_01c,
-    };
-    if let Some(spec) = spec_opt {
-        dt::eval_ddrc_with_spec(spec, input).ok()
-    } else {
-        let btype = read_trimmed(&env.batt_dir.join("battery_type"));
-        let spec = dt::probe_dt_spec(&env.dt_root, btype.as_deref()).ok()?;
-        dt::eval_ddrc_with_spec(&spec, input).ok()
-    }
+    dt::eval_ddrc_dir_fast(
+        &ddrc_dir,
+        dt::DdrcEvalInput {
+            counts,
+            cc,
+            cali,
+            temp_01c,
+        },
+    )
+    .ok()
+    .map(|ev| ev.vbat0_mv)
+}
+
+fn eval_live_ddrc_with_spec(env: &SysEnv, spec: &dt::DtDdrcSpec) -> Option<dt::DdrcEval> {
+    let common = env.common_dir();
+    let counts = read_trimmed(&common.join("deep_dischg_counts"))
+        .and_then(|s| parse_i64_strict(&s))?;
+    let cc = read_trimmed(&env.batt_dir.join("battery_cc"))
+        .and_then(|s| parse_i64_strict(&s))?;
+    let cali = read_trimmed(&common.join("deep_dischg_count_cali"))
+        .and_then(|s| parse_i64_strict(&s))
+        .unwrap_or(0);
+    let temp_01c = read_trimmed(&env.ps_batt_dir.join("temp")).and_then(|s| parse_i64_strict(&s));
+    dt::eval_ddrc_with_spec(
+        spec,
+        dt::DdrcEvalInput {
+            counts,
+            cc,
+            cali,
+            temp_01c,
+        },
+    )
+    .ok()
 }
 
 /// Collect a coherent single-pass observation snapshot for `decide_uv_hw`.
-pub fn read_uv_obs(env: &SysEnv, policy_state: &UvPolicyState) -> UvObs {
+/// Skips DT DDRC fallback entirely when `cap` is not `Ready` (zero DT scans on unsupported/conflict devices).
+pub fn read_uv_obs(
+    env: &SysEnv,
+    cap: UvCapState,
+    cell_series: CellSeries,
+    policy_state: &UvPolicyState,
+    cached_blog_vbat: Option<i64>,
+) -> UvObs {
     let gauge_shutdown = read_shutdown_votable(env);
     let target_dir = env.vot_dir.join(VOT_TARGET_SHUTDOWN);
     let target_shutdown_exists = target_dir.is_dir();
     let target_shutdown_forced = target_shutdown_exists
         && read_trimmed(&target_dir.join("force_active")).as_deref() == Some("1");
-    let vbat_now = read_live_vbat_mv(env);
+    let vbat_now = read_live_vbat_mv(env, cell_series, cached_blog_vbat);
     let vbat_uv = read_trimmed(&env.batt_dir.join("vbat_uv"))
         .and_then(|s| parse_i64_strict(&s))
         .filter(|&v| (2000..=5000).contains(&v))
         .map(CellMv);
-    // Only traverse DT tables for orig_vbat0 fallback when vendor status voters are absent.
-    let orig_vbat0_dt = if gauge_shutdown.vendor_shutdown_mv().is_none() {
-        eval_live_ddrc(env, None).map(|ev| ev.vbat0_mv)
+    // O(1) cached-dir fallback only when device is Ready and vendor status voters are absent.
+    let orig_vbat0_dt = if cap.is_ready() && gauge_shutdown.vendor_shutdown_mv().is_none() {
+        eval_live_ddrc_cached_dir(env)
     } else {
         None
     };
@@ -352,7 +444,7 @@ fn apply_super_ps_policy(
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             );
-            if txt.contains("Parcel") && !txt.contains("Exception") {
+            if o.status.success() && is_binder_parcel_ok(&txt) {
                 ready = true;
                 break;
             }
@@ -398,7 +490,7 @@ fn apply_super_ps_policy(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    if out.status.success() && txt.contains("Parcel") && !txt.contains("Exception") {
+    if out.status.success() && is_binder_parcel_ok(&txt) {
         state.orig = next_orig;
         state.applied = true;
         state.last_warn.clear();
@@ -438,6 +530,11 @@ fn restore_super_ps_policy(env: &SysEnv, state: &mut UvPolicyState) {
                         chmod_mode(&env.policy_xml, 0o600);
                         let _ = Command::new(find_cmd("chown"))
                             .args(["system:system", &env.policy_xml.to_string_lossy()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let _ = Command::new(find_cmd("restorecon"))
+                            .arg(&env.policy_xml)
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .status();
@@ -528,33 +625,19 @@ fn reconcile_desired(
     }
 }
 
-/// Pure pre-flight check invoked BEFORE mutating `cvchg.conf` in WebUI `set_conf`/`reset_conf`.
-pub fn validate_transition(
+/// Reconcile Mode A1 hardware state assuming caller ALREADY holds `logs/.uv.lock`
+/// (eliminates TOCTOU between validation, hardware reconciliation, and `cvchg.conf` writes).
+pub fn reconcile_from_conf_unlocked(
     env: &SysEnv,
     cfg: UvConfig,
-    allow_low_volt: bool,
-) -> Result<DesiredUvHw, UvDecisionError> {
-    let cap = resolve_uv_cap(env);
-    let state = load_policy_state(env);
-    let obs = read_uv_obs(env, &state);
-    policy::decide_uv_hw(cap, cfg, &obs, allow_low_volt)
-}
-
-/// Reconcile Mode A1 hardware state under `logs/.uv.lock` after config changes.
-pub fn reconcile_from_conf(
-    env: &SysEnv,
-    cfg: UvConfig,
+    cell_series: CellSeries,
     allow_low_volt: bool,
     policy_wait_secs: u64,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<UvApplyOutcome, UvApplyError> {
-    let _lock = DirLock::acquire(env.uv_lock_dir(), 40).ok_or_else(|| UvApplyError {
-        code: "lock_busy",
-        detail: "uv_lock".to_string(),
-    })?;
     let cap = resolve_uv_cap(env);
     let mut state = load_policy_state(env);
-    let obs = read_uv_obs(env, &state);
+    let obs = read_uv_obs(env, cap, cell_series, &state, None);
     let desired = policy::decide_uv_hw(cap, cfg, &obs, allow_low_volt)?;
     let policy_warn = reconcile_desired(env, desired, &mut state, policy_wait_secs, stop_flag)?;
     Ok(UvApplyOutcome {
@@ -563,10 +646,38 @@ pub fn reconcile_from_conf(
     })
 }
 
+/// Reconcile Mode A1 hardware state under `logs/.uv.lock`.
+pub fn reconcile_from_conf(
+    env: &SysEnv,
+    cfg: UvConfig,
+    cell_series: CellSeries,
+    allow_low_volt: bool,
+    policy_wait_secs: u64,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<UvApplyOutcome, UvApplyError> {
+    let _lock = DirLock::acquire(env.uv_lock_dir(), 40).ok_or_else(|| UvApplyError {
+        code: "lock_busy",
+        detail: "uv_lock".to_string(),
+    })?;
+    reconcile_from_conf_unlocked(
+        env,
+        cfg,
+        cell_series,
+        allow_low_volt,
+        policy_wait_secs,
+        stop_flag,
+    )
+}
+
 /// Boot-time Mode A1 sync called by `service.rs` once drivers stabilize (before `cvchg wait`).
 /// Never fails boot; returns a concise human-readable log summary.
-pub fn sync_on_boot(env: &SysEnv, cfg: UvConfig, stop_flag: &AtomicBool) -> String {
-    match reconcile_from_conf(env, cfg, false, 10, Some(stop_flag)) {
+pub fn sync_on_boot(
+    env: &SysEnv,
+    cfg: UvConfig,
+    cell_series: CellSeries,
+    stop_flag: &AtomicBool,
+) -> String {
+    match reconcile_from_conf(env, cfg, cell_series, false, 10, Some(stop_flag)) {
         Ok(out) => match out.desired {
             DesiredUvHw::NoOp => {
                 if cfg.enable {
@@ -613,9 +724,9 @@ pub fn cleanup_on_uninstall(env: &SysEnv) -> String {
             cleared = true;
         }
         let _ = force_clear_shutdown_votable(env, VOT_TARGET_SHUTDOWN);
-    }
-    if state.applied || state.orig != PolicyOrigState::None {
-        restore_super_ps_policy(env, &mut state);
+        if state.applied || state.orig != PolicyOrigState::None {
+            restore_super_ps_policy(env, &mut state);
+        }
     }
 
     let _ = fs::remove_file(env.uv_policy_state_file());
@@ -628,17 +739,26 @@ pub fn cleanup_on_uninstall(env: &SysEnv) -> String {
     )
 }
 
+/// Context passed from `webui/status.rs` to reuse already-read snapshots (single-read invariant).
+pub struct UvStatusCtx<'a> {
+    pub cfg: UvConfig,
+    pub cell_series: CellSeries,
+    pub pre_uv_policy: Option<UvPolicy>,
+    pub proc_modules: Option<&'a str>,
+    pub blog_vbat_mv: Option<i64>,
+}
+
 /// Emit Mode A1 status keys for `webui status` (strictly `KEY=VALUE` protocol).
-pub fn emit_status_kv(env: &SysEnv, cfg: UvConfig) -> String {
-    let cap = resolve_uv_cap(env);
+pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
+    let cap = resolve_uv_cap_with(env, Some(ctx.pre_uv_policy), ctx.proc_modules);
     let state = load_policy_state(env);
-    let obs = read_uv_obs(env, &state);
+    let obs = read_uv_obs(env, cap, ctx.cell_series, &state, ctx.blog_vbat_mv);
     let pol = cap.policy();
 
     let supported = u8::from(cap.is_ready());
     let active = u8::from(cap.is_ready() && obs.gauge_shutdown.force_active);
-    let target_eff = match (cfg.enable, pol) {
-        (true, Some(p)) => p.resolve_target(cfg.target_mv).0,
+    let target_eff = match (ctx.cfg.enable, pol) {
+        (true, Some(p)) => p.resolve_target(ctx.cfg.target_mv).0,
         _ => 0,
     };
     let eff_sd = if obs.gauge_shutdown.force_active && obs.gauge_shutdown.force_val > 0 {
@@ -700,10 +820,10 @@ pub fn emit_status_kv(env: &SysEnv, cfg: UvConfig) -> String {
 }
 
 /// Emit sanitized read-only `[UV_SHUTDOWN]` diagnostic section for `cvchg recon` and `bundle`.
-pub fn emit_recon_section(env: &SysEnv) -> String {
+pub fn emit_recon_section(env: &SysEnv, cell_series: CellSeries) -> String {
     let cap = resolve_uv_cap(env);
     let state = load_policy_state(env);
-    let obs = read_uv_obs(env, &state);
+    let obs = read_uv_obs(env, cap, cell_series, &state, None);
     let btype = read_trimmed(&env.batt_dir.join("battery_type")).unwrap_or_else(|| "NA".into());
 
     let mut out = String::with_capacity(512);
@@ -754,7 +874,7 @@ pub fn emit_recon_section(env: &SysEnv) -> String {
             spec.table_min_v0_mv.0,
             spec.table_max_v0_mv.0
         ));
-        if let Some(ev) = eval_live_ddrc(env, Some(&spec)) {
+        if let Some(ev) = eval_live_ddrc_with_spec(env, &spec) {
             out.push_str(&format!(
                 "ddrc_eval: node={} ratio={} region={}({}) temp={}({}) -> orig_v0={} orig_v1={}\n",
                 ev.batt_node,

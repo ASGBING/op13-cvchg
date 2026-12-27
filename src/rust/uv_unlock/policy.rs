@@ -18,24 +18,27 @@ pub const UV_EARLY_SILICON_FLOOR_MV: i64 = 2800;
 pub const UV_MAX_CEIL_MV: i64 = 3300;
 
 /// Compact cacheable DT DDRC probe summary (zero static per-SKU lookup tables).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DtDdrcSummary {
     pub has_ddrc: bool,
     pub uv_thr_mv: Option<CellMv>,
     pub fresh_vbat0_mv: Option<CellMv>,
     pub fresh_vbat1_mv: Option<CellMv>,
+    /// Cached `ddrc_dir` path relative to `dt_root` (enables O(1) fallback evaluation without DT walks).
+    pub ddrc_rel: String,
 }
 
 impl DtDdrcSummary {
-    pub fn to_cache_line(self) -> String {
+    pub fn to_cache_line(&self) -> String {
         if !self.has_ddrc {
             return "has_ddrc=0\n".to_string();
         }
         format!(
-            "has_ddrc=1 uv_thr={} fresh_v0={} fresh_v1={}\n",
+            "has_ddrc=1 uv_thr={} fresh_v0={} fresh_v1={} ddrc_rel={}\n",
             self.uv_thr_mv.map(|v| v.0).unwrap_or(0),
             self.fresh_vbat0_mv.map(|v| v.0).unwrap_or(0),
             self.fresh_vbat1_mv.map(|v| v.0).unwrap_or(0),
+            sanitize_single_line(&self.ddrc_rel),
         )
     }
 
@@ -45,11 +48,16 @@ impl DtDdrcSummary {
         let mut uv_thr = None;
         let mut fresh_v0 = None;
         let mut fresh_v1 = None;
+        let mut ddrc_rel = String::new();
 
         for tok in raw.split_whitespace() {
             let Some((k, v)) = tok.split_once('=') else {
                 continue;
             };
+            if k == "ddrc_rel" {
+                ddrc_rel = sanitize_single_line(v);
+                continue;
+            }
             let Ok(n) = v.parse::<i64>() else {
                 continue;
             };
@@ -78,6 +86,7 @@ impl DtDdrcSummary {
             uv_thr_mv: uv_thr,
             fresh_vbat0_mv: fresh_v0,
             fresh_vbat1_mv: fresh_v1,
+            ddrc_rel,
         })
     }
 }
@@ -115,7 +124,7 @@ impl UvPolicy {
 ///
 /// Auto `default_target` stays conservatively anchored to `uv_thr` (`<= fresh_v1`),
 /// never dropping below DT-declared `deep_spec,uv_thr` without an explicit user target.
-pub fn derive_uv_policy(summary: DtDdrcSummary) -> Option<UvPolicy> {
+pub fn derive_uv_policy(summary: &DtDdrcSummary) -> Option<UvPolicy> {
     if !summary.has_ddrc {
         return None;
     }
@@ -129,9 +138,15 @@ pub fn derive_uv_policy(summary: DtDdrcSummary) -> Option<UvPolicy> {
         return None;
     }
 
-    let min_mv = uv_thr
-        .min(UV_EARLY_SILICON_FLOOR_MV)
-        .clamp(UV_MIN_FLOOR_MV, UV_EARLY_SILICON_FLOOR_MV);
+    // Only permit the 2800mV early silicon-carbon floor when DT `uv_thr <= 3000`;
+    // any future cell declaring `uv_thr > 3000` stays conservatively anchored to `uv_thr`.
+    let min_mv = if uv_thr <= 3000 {
+        uv_thr
+            .min(UV_EARLY_SILICON_FLOOR_MV)
+            .clamp(UV_MIN_FLOOR_MV, UV_EARLY_SILICON_FLOOR_MV)
+    } else {
+        uv_thr.clamp(UV_MIN_FLOOR_MV, UV_MAX_CEIL_MV)
+    };
     let max_mv = fresh_v1
         .max(fresh_v0)
         .max(min_mv + 100)
@@ -236,10 +251,13 @@ pub struct UvStatusFields {
     pub effective_val: Option<i64>,
     pub deep_count_val: Option<i64>,
     pub spec_val: Option<i64>,
+    /// Maximum vote among ALL enabled (`en=1`) non-`DEBUG_FORCE_CLIENT` voters in `[2000, 4500]` mV.
+    pub max_vendor_val: Option<i64>,
 }
 
 /// Pure single-pass parser for `GAUGE_SHUTDOWN_VOLTAGE/status` (handles both real kernel
-/// tab-separated format and comma-separated mock format, ignoring disabled voters `en=0`).
+/// tab-separated format and comma-separated mock format, ignoring disabled voters `en=0`
+/// and aggregating all active non-forced vendor voters for `Max`-votable accuracy).
 pub fn parse_shutdown_status(content: &str) -> UvStatusFields {
     let mut out = UvStatusFields::default();
     for raw in content.lines() {
@@ -264,7 +282,7 @@ pub fn parse_shutdown_status(content: &str) -> UvStatusFields {
             continue;
         };
         let client = client_raw.trim();
-        if client != "DEEP_COUNT_VOTER" && client != "SPEC_VOTER" {
+        if client.is_empty() || client == "DEBUG_FORCE_CLIENT" {
             continue;
         }
         let mut enabled = false;
@@ -280,9 +298,12 @@ pub fn parse_shutdown_status(content: &str) -> UvStatusFields {
         }
         if enabled {
             if let Some(n) = val {
+                if (2000..=4500).contains(&n) {
+                    out.max_vendor_val = Some(out.max_vendor_val.map_or(n, |cur| cur.max(n)));
+                }
                 if client == "DEEP_COUNT_VOTER" {
                     out.deep_count_val = Some(n);
-                } else {
+                } else if client == "SPEC_VOTER" {
                     out.spec_val = Some(n);
                 }
             }
@@ -301,18 +322,52 @@ pub struct UvVotableSnap {
 }
 
 impl UvVotableSnap {
-    /// Vendor's live non-forced shutdown threshold (`Max` of active `SPEC_VOTER` & `DEEP_COUNT_VOTER`).
+    /// Vendor's live non-forced shutdown threshold (`Max` across all enabled non-force voters).
     pub fn vendor_shutdown_mv(&self) -> Option<CellMv> {
-        match (self.status.deep_count_val, self.status.spec_val) {
-            (Some(d), Some(s)) => Some(CellMv(d.max(s))),
-            (Some(d), None) => Some(CellMv(d)),
-            (None, Some(s)) => Some(CellMv(s)),
-            (None, None) => (!self.force_active)
-                .then_some(self.status.effective_val)
-                .flatten()
-                .map(CellMv),
-        }
+        self.status
+            .max_vendor_val
+            .or_else(|| {
+                (!self.force_active)
+                    .then_some(self.status.effective_val)
+                    .flatten()
+                    .filter(|&v| (2000..=4500).contains(&v))
+            })
+            .map(CellMv)
     }
+}
+
+/// Strictly verify an Android `/system/bin/service call` stdout/stderr payload.
+///
+/// Android `service call` exits with code 0 even when the remote Binder throws
+/// `SecurityException` (whose UTF-16LE ASCII preview prints as `'S.e.c.u.r.i.t.y.E.x.c.e.p.t.i.o.n.'`,
+/// which defeats naive `!contains("Exception")` checks). Checking that the very first 32-bit
+/// hex word in the returned `Parcel(...)` equals `00000000` (`EX_NONE`) prevents false positives.
+pub fn is_binder_parcel_ok(output: &str) -> bool {
+    let Some(idx) = output.find("Parcel(") else {
+        return false;
+    };
+    let prefix = &output[..idx];
+    if prefix.contains("Transaction too large") || prefix.contains("Error:") {
+        return false;
+    }
+    let rest = &output[idx + "Parcel(".len()..];
+    let body = rest.split(')').next().unwrap_or(rest);
+    for tok in body.split_whitespace() {
+        if tok.starts_with('\'') {
+            return false;
+        }
+        if tok.starts_with("0x") || tok.starts_with("0X") {
+            if tok.ends_with(':') {
+                continue;
+            }
+            return false;
+        }
+        if tok.len() == 8 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return tok == "00000000";
+        }
+        return false;
+    }
+    false
 }
 
 /// All external runtime observations injected into `decide_uv_hw`.
@@ -359,6 +414,9 @@ pub enum UvDecisionError {
         target_mv: CellMv,
         need_mv: CellMv,
     },
+    VoltageUnavailable {
+        target_mv: CellMv,
+    },
 }
 
 impl UvDecisionError {
@@ -368,6 +426,7 @@ impl UvDecisionError {
             UvDecisionError::Unsupported(_) => "uv_unsupported_device",
             UvDecisionError::TargetOutOfRange { .. } => "uv_target_out_of_range",
             UvDecisionError::LowVoltage { .. } => "uv_low_voltage",
+            UvDecisionError::VoltageUnavailable { .. } => "uv_voltage_unavailable",
         }
     }
 
@@ -386,6 +445,9 @@ impl UvDecisionError {
                 "vbat={}mV<need={}mV(restore={}mV)",
                 vbat_now.0, need_mv.0, target_mv.0
             ),
+            UvDecisionError::VoltageUnavailable { target_mv } => {
+                format!("vbat_unavailable(need>{}mV)", target_mv.0 + UV_LOW_VBAT_GUARD_MARGIN_MV)
+            }
         }
     }
 }
@@ -424,19 +486,24 @@ pub fn decide_uv_hw(
                 max: pol.max_mv,
             });
         }
-        // Guard against raising an active shutdown threshold above current battery voltage.
+        // Guard against raising an active shutdown threshold above current battery voltage (fail-closed if unreadable).
         if !allow_low_volt
             && obs.gauge_shutdown.force_active
             && target.0 > obs.gauge_shutdown.force_val
         {
-            if let Some(vnow) = obs.vbat_now {
-                let need = CellMv(target.0 + UV_LOW_VBAT_GUARD_MARGIN_MV);
-                if vnow.0 < need.0 {
-                    return Err(UvDecisionError::LowVoltage {
-                        vbat_now: vnow,
-                        target_mv: target,
-                        need_mv: need,
-                    });
+            match obs.vbat_now {
+                Some(vnow) => {
+                    let need = CellMv(target.0 + UV_LOW_VBAT_GUARD_MARGIN_MV);
+                    if vnow.0 < need.0 {
+                        return Err(UvDecisionError::LowVoltage {
+                            vbat_now: vnow,
+                            target_mv: target,
+                            need_mv: need,
+                        });
+                    }
+                }
+                None => {
+                    return Err(UvDecisionError::VoltageUnavailable { target_mv: target });
                 }
             }
         }
@@ -459,13 +526,20 @@ pub fn decide_uv_hw(
             .or(obs.orig_vbat0_dt)
             .unwrap_or(pol.fresh_vbat0);
         if restore_thr.0 > obs.gauge_shutdown.force_val {
-            if let Some(vnow) = obs.vbat_now {
-                let need = CellMv(restore_thr.0 + UV_LOW_VBAT_GUARD_MARGIN_MV);
-                if vnow.0 < need.0 {
-                    return Err(UvDecisionError::LowVoltage {
-                        vbat_now: vnow,
+            match obs.vbat_now {
+                Some(vnow) => {
+                    let need = CellMv(restore_thr.0 + UV_LOW_VBAT_GUARD_MARGIN_MV);
+                    if vnow.0 < need.0 {
+                        return Err(UvDecisionError::LowVoltage {
+                            vbat_now: vnow,
+                            target_mv: restore_thr,
+                            need_mv: need,
+                        });
+                    }
+                }
+                None => {
+                    return Err(UvDecisionError::VoltageUnavailable {
                         target_mv: restore_thr,
-                        need_mv: need,
                     });
                 }
             }

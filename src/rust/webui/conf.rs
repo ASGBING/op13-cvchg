@@ -76,34 +76,51 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     }
 
     let new_uv = cfg.uv_config();
-    if touched_uv || new_uv != old_uv {
-        if let Err(e) = crate::uv_unlock::validate_transition(env, new_uv, uv_force) {
-            return (1, err_out(e.code(), Some(&e.detail())));
-        }
-    }
-
-    if !conf_update_keys(env, &persist_args, true) {
-        return (1, err_out("write_failed", None));
-    }
-
     let mut uv_policy_warn = String::new();
-    if touched_uv || new_uv != old_uv {
-        match crate::uv_unlock::reconcile_from_conf(env, new_uv, uv_force, 2, None) {
+    let need_uv_reconcile = touched_uv || new_uv != old_uv;
+    // Hold `uv.lock` across validation, hardware reconciliation, and `cvchg.conf` persistence
+    // (strict lock order: `conf.lock -> uv.lock`). Reconcile hardware BEFORE mutating `cvchg.conf`
+    // so a rejected transition or votable failure never leaves partial/un-synced config edits on disk.
+    let _uv_lock = if need_uv_reconcile {
+        match DirLock::acquire(env.uv_lock_dir(), 40) {
+            Some(l) => Some(l),
+            None => return (1, err_out("lock_busy", Some("uv_lock"))),
+        }
+    } else {
+        None
+    };
+    if need_uv_reconcile {
+        match crate::uv_unlock::reconcile_from_conf_unlocked(
+            env,
+            new_uv,
+            policy.cell_series,
+            uv_force,
+            2,
+            None,
+        ) {
             Ok(outcome) => {
                 if let Some(w) = outcome.policy_warn {
                     uv_policy_warn = w;
                 }
             }
             Err(e) => {
-                let rollback = vec![
-                    format!("UV_UNLOCK_ENABLE={}", u8::from(old_uv.enable)),
-                    format!("UV_TARGET_MV={}", old_uv.target_mv),
-                    format!("UV_NO_SUPER_PS={}", u8::from(old_uv.no_super_ps)),
-                ];
-                let _ = conf_update_keys(env, &rollback, true);
                 return (1, err_out(e.code, Some(&e.detail)));
             }
         }
+    }
+
+    if !conf_update_keys(env, &persist_args, true) {
+        if need_uv_reconcile {
+            let _ = crate::uv_unlock::reconcile_from_conf_unlocked(
+                env,
+                old_uv,
+                policy.cell_series,
+                true,
+                1,
+                None,
+            );
+        }
+        return (1, err_out("write_failed", None));
     }
 
     let pids = find_module_pids_fast(env);
@@ -168,20 +185,40 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
         Some(l) => l,
         None => return (1, err_out("lock_busy", None)),
     };
-    let (old, _) = load_config_and_policy(env);
+    let _uv_lock = match DirLock::acquire(env.uv_lock_dir(), 40) {
+        Some(l) => l,
+        None => return (1, err_out("lock_busy", Some("uv_lock"))),
+    };
+    let (old, old_policy) = load_config_and_policy(env);
     let default_uv = crate::uv_unlock::UvConfig {
         enable: false,
         target_mv: 0,
         no_super_ps: true,
     };
-    if let Err(e) = crate::uv_unlock::validate_transition(env, default_uv, false) {
-        return (1, err_out(e.code(), Some(&e.detail())));
+    // Reconcile hardware release BEFORE overwriting `cvchg.conf` so low-voltage rejection
+    // or votable write errors never silently leave config reset while hardware remains forced.
+    if let Err(e) = crate::uv_unlock::reconcile_from_conf_unlocked(
+        env,
+        default_uv,
+        old_policy.cell_series,
+        false,
+        2,
+        None,
+    ) {
+        return (1, err_out(e.code, Some(&e.detail)));
     }
     if !conf_write_default(env, true) {
+        let _ = crate::uv_unlock::reconcile_from_conf_unlocked(
+            env,
+            old.uv_config(),
+            old_policy.cell_series,
+            true,
+            1,
+            None,
+        );
         return (1, err_out("write_failed", None));
     }
     let (cfg, policy) = load_config_and_policy(env);
-    let _ = crate::uv_unlock::reconcile_from_conf(env, cfg.uv_config(), false, 2, None);
     let pids = find_module_pids_fast(env);
     let ht_active = read_ht_active_fast(env, pids.ctl_pid);
     let ht_hold = ht_hold_status(env, &cfg, &policy, None, None, pids.ctl_pid, ht_active);

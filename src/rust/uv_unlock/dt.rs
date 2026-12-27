@@ -18,6 +18,31 @@ pub struct DdrcRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DtProbeError {
+    /// Transient early-boot ambiguity: multiple `<battery_type>` DT children exist while
+    /// `battery_type` sysfs is not ready yet. Callers must NOT negative-cache this error.
+    AmbiguousBatteryType,
+    Permanent(String),
+}
+
+impl DtProbeError {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, DtProbeError::AmbiguousBatteryType)
+    }
+}
+
+impl std::fmt::Display for DtProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DtProbeError::AmbiguousBatteryType => {
+                f.write_str("ambiguous multiple battery_type nodes without battery_type sysfs")
+            }
+            DtProbeError::Permanent(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtDdrcSpec {
     pub ddrc_dir: PathBuf,
     pub batt_node: String,
@@ -213,7 +238,8 @@ fn find_mms_gauge_recursive(dir: &Path, max_depth: usize) -> Option<PathBuf> {
     None
 }
 
-/// Locate an enabled `oplus,mms_gauge` Device Tree node under `dt_root` (Qualcomm & MediaTek).
+/// Locate an enabled `oplus,mms_gauge` Device Tree node with a `ddrc_strategy` descendant
+/// under `dt_root` (Qualcomm & MediaTek).
 pub fn locate_mms_gauge_dt_dir(dt_root: &Path) -> Option<PathBuf> {
     if !dt_root.is_dir() {
         return None;
@@ -224,11 +250,24 @@ pub fn locate_mms_gauge_dt_dir(dt_root: &Path) -> Option<PathBuf> {
         "soc/oplus_chg/oplus,mms_gauge",
     ] {
         let cand = dt_root.join(rel);
-        if cand.is_dir() && dt_node_enabled(&cand) && dt_path_enabled(dt_root, &cand) {
+        if cand.is_dir()
+            && dt_node_enabled(&cand)
+            && dt_path_enabled(dt_root, &cand)
+            && dir_has_ddrc_descendant(&cand)
+        {
             return Some(cand);
         }
     }
     find_mms_gauge_recursive(dt_root, 4)
+}
+
+fn is_safe_dt_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 /// Locate the authoritative `ddrc_strategy` directory under `mms_gauge_dt`.
@@ -238,20 +277,31 @@ pub fn locate_mms_gauge_dt_dir(dt_root: &Path) -> Option<PathBuf> {
 ///    avoids hitting top-level decoy tables on OnePlus 13 / GT7 Pro / GT8 Pro / Ace 3 Pro / Ace 5 / GT6.
 /// 2. If enabled battery child directories with `ddrc_strategy` exist:
 ///    - If `battery_type` is known and mismatches the child node, fail closed (never guess).
-///    - If `battery_type` is absent and >1 children exist, fail closed.
+///    - If `battery_type` is absent and >1 children exist, fail closed (`AmbiguousBatteryType`).
 /// 3. Otherwise (37/43 models have no `<battery_type>` child), use `<mms_gauge>/ddrc_strategy`
 ///    (or `ddrc_strategy_0`).
 pub fn locate_ddrc_dir(
     mms_gauge_dt: &Path,
     battery_type: Option<&str>,
-) -> Result<(PathBuf, String, bool, bool), String> {
+) -> Result<(PathBuf, String, bool, bool), DtProbeError> {
     if !mms_gauge_dt.is_dir() || !dt_node_enabled(mms_gauge_dt) {
-        return Err(format!(
+        return Err(DtProbeError::Permanent(format!(
             "mms_gauge DT dir missing or disabled: {}",
             mms_gauge_dt.display()
-        ));
+        )));
     }
-    let bt = battery_type.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let bt = match battery_type.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !is_safe_dt_child_name(raw) {
+                return Err(DtProbeError::Permanent(format!(
+                    "invalid battery_type path segment: {}",
+                    raw
+                )));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
 
     // 1. Exact battery_type child
     if let Some(b) = bt {
@@ -298,16 +348,13 @@ pub fn locate_ddrc_dir(
         if let Some(b) = bt {
             let first = &child_candidates[0];
             if first.0 != b {
-                return Err(format!(
+                return Err(DtProbeError::Permanent(format!(
                     "battery_type={} mismatches child node={}",
                     b, first.0
-                ));
+                )));
             }
         } else if child_candidates.len() > 1 {
-            return Err(format!(
-                "ambiguous multiple battery_type nodes ({}) without battery_type sysfs",
-                child_candidates.len()
-            ));
+            return Err(DtProbeError::AmbiguousBatteryType);
         }
         let (cname, cpath) = &child_candidates[0];
         let d1 = mms_gauge_dt.join(cname).join("ddrc_strategy_1");
@@ -325,10 +372,10 @@ pub fn locate_ddrc_dir(
         }
     }
 
-    Err(format!(
+    Err(DtProbeError::Permanent(format!(
         "no ddrc_strategy found under {}",
         mms_gauge_dt.display()
-    ))
+    )))
 }
 
 fn read_uv_thr_for_node(mms_gauge_dt: &Path, ddrc_dir: &Path) -> Option<CellMv> {
@@ -351,13 +398,7 @@ fn read_uv_thr_for_node(mms_gauge_dt: &Path, ddrc_dir: &Path) -> Option<CellMv> 
     None
 }
 
-/// Probe full DT DDRC metadata including fresh 0-cycle baseline voltages and min/max bounds.
-pub fn probe_dt_spec(dt_root: &Path, battery_type: Option<&str>) -> Result<DtDdrcSpec, String> {
-    let mms_gauge_dt = locate_mms_gauge_dt_dir(dt_root)
-        .ok_or_else(|| format!("mms_gauge DT dir missing under {}", dt_root.display()))?;
-    let (ddrc_dir, batt_node, is_top_level, dual_ddrc) =
-        locate_ddrc_dir(&mms_gauge_dt, battery_type)?;
-
+fn read_validated_ranges(ddrc_dir: &Path) -> Result<(Vec<u32>, Vec<i32>), String> {
     let ratio_range = read_be_u32_vec(&ddrc_dir.join("oplus,ratio_range"))
         .ok_or_else(|| "missing oplus,ratio_range".to_string())?;
     if ratio_range.len() != 5 {
@@ -378,6 +419,19 @@ pub fn probe_dt_spec(dt_root: &Path, battery_type: Option<&str>) -> Result<DtDdr
     if temp_range.windows(2).any(|w| w[0] > w[1]) {
         return Err(format!("non-monotonic temp_range: {:?}", temp_range));
     }
+    Ok((ratio_range, temp_range))
+}
+
+/// Probe full DT DDRC metadata including fresh 0-cycle baseline voltages and min/max bounds.
+pub fn probe_dt_spec(dt_root: &Path, battery_type: Option<&str>) -> Result<DtDdrcSpec, DtProbeError> {
+    let mms_gauge_dt = locate_mms_gauge_dt_dir(dt_root).ok_or_else(|| {
+        DtProbeError::Permanent(format!("mms_gauge DT dir missing under {}", dt_root.display()))
+    })?;
+    let (ddrc_dir, batt_node, is_top_level, dual_ddrc) =
+        locate_ddrc_dir(&mms_gauge_dt, battery_type)?;
+
+    let (ratio_range, temp_range) =
+        read_validated_ranges(&ddrc_dir).map_err(DtProbeError::Permanent)?;
 
     let temp_names: &[&str] = if temp_range.len() == 5 {
         &TEMP_NAMES_6
@@ -391,9 +445,10 @@ pub fn probe_dt_spec(dt_root: &Path, battery_type: Option<&str>) -> Result<DtDdr
     };
 
     let min_dir = ddrc_dir.join(RATIO_DIRS[0]);
-    let fresh_bytes = fs::read(min_dir.join(room_temp_name))
-        .map_err(|_| format!("missing fresh table {}/{}", RATIO_DIRS[0], room_temp_name))?;
-    let fresh_rows = parse_ddrc_table(&fresh_bytes)?;
+    let fresh_bytes = fs::read(min_dir.join(room_temp_name)).map_err(|_| {
+        DtProbeError::Permanent(format!("missing fresh table {}/{}", RATIO_DIRS[0], room_temp_name))
+    })?;
+    let fresh_rows = parse_ddrc_table(&fresh_bytes).map_err(DtProbeError::Permanent)?;
 
     // Some tables have a 15-cycle break-in row at f0=0 slightly above f0=15 (e.g. OP13: 3100 -> 3000/3060).
     // Take the lowest baseline among rows with cycle_thr <= 15 as the true fresh 0-cycle baseline.
@@ -446,8 +501,31 @@ pub fn probe_dt_spec(dt_root: &Path, battery_type: Option<&str>) -> Result<DtDdr
     })
 }
 
+/// Fast O(1) DDRC evaluation from a cached `ddrc_dir` (reads only range metadata + 1 table file,
+/// avoiding recursive DT scans and 36-table full sweeps on hot status paths).
+pub fn eval_ddrc_dir_fast(ddrc_dir: &Path, input: DdrcEvalInput) -> Result<DdrcEval, String> {
+    let (ratio_range, temp_range) = read_validated_ranges(ddrc_dir)?;
+    eval_ddrc_core(ddrc_dir, "cached", &ratio_range, &temp_range, input)
+}
+
 /// Evaluate a pre-probed `DtDdrcSpec` using exact `oplus_chg_v2` driver semantics.
 pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<DdrcEval, String> {
+    eval_ddrc_core(
+        &spec.ddrc_dir,
+        &spec.batt_node,
+        &spec.ratio_range,
+        &spec.temp_range,
+        input,
+    )
+}
+
+fn eval_ddrc_core(
+    ddrc_dir: &Path,
+    batt_node: &str,
+    ratio_range: &[u32],
+    temp_range: &[i32],
+    input: DdrcEvalInput,
+) -> Result<DdrcEval, String> {
     if !(0..=1_000_000).contains(&input.counts) {
         return Err(format!("counts out of range: {}", input.counts));
     }
@@ -458,7 +536,7 @@ pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<Dd
         return Err(format!("count_cali out of range: {}", input.cali));
     }
 
-    let scale = if spec.ratio_range.last().copied().unwrap_or(90) <= 15 {
+    let scale = if ratio_range.last().copied().unwrap_or(90) <= 15 {
         1i64
     } else {
         10i64
@@ -471,7 +549,7 @@ pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<Dd
 
     // b.hs (>=): ascend region for each threshold met
     let mut region = 0usize;
-    for (i, &thr) in spec.ratio_range.iter().enumerate() {
+    for (i, &thr) in ratio_range.iter().enumerate() {
         if ratio >= thr as i64 {
             region = i + 1;
         }
@@ -480,15 +558,15 @@ pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<Dd
     let region_name = RATIO_DIRS[region];
 
     // b.le (<=): first threshold >= temp selects band; missing temp falls back to room-temp band
-    let temp_names: &[&str] = if spec.temp_range.len() == 5 {
+    let temp_names: &[&str] = if temp_range.len() == 5 {
         &TEMP_NAMES_6
     } else {
         &TEMP_NAMES_4
     };
-    let mut temp_idx = if spec.temp_range.len() == 5 { 4 } else { 2 };
+    let mut temp_idx = if temp_range.len() == 5 { 4 } else { 2 };
     if let Some(t) = input.temp_01c {
         temp_idx = temp_names.len() - 1;
-        for (j, &thr) in spec.temp_range.iter().enumerate() {
+        for (j, &thr) in temp_range.iter().enumerate() {
             if t <= thr as i64 {
                 temp_idx = j;
                 break;
@@ -497,7 +575,7 @@ pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<Dd
     }
     let temp_name = temp_names[temp_idx];
 
-    let table_path = spec.ddrc_dir.join(region_name).join(temp_name);
+    let table_path = ddrc_dir.join(region_name).join(temp_name);
     let bytes = fs::read(&table_path)
         .map_err(|_| format!("missing table {}/{}", region_name, temp_name))?;
     let rows = parse_ddrc_table(&bytes)?;
@@ -520,7 +598,7 @@ pub fn eval_ddrc_with_spec(spec: &DtDdrcSpec, input: DdrcEvalInput) -> Result<Dd
     }
 
     Ok(DdrcEval {
-        batt_node: spec.batt_node.clone(),
+        batt_node: batt_node.to_string(),
         ratio,
         region,
         region_name,
