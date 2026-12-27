@@ -42,9 +42,10 @@ pub use engine::{
 };
 #[cfg(test)]
 pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage, StockCsvTracker,
-    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
-    STOCK_CSV_INTERVAL_MS,
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage, StockCsvSample,
+    StockCsvTracker, ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C,
+    SHELL_GATE_SVOOC_OFF_01C, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
+    STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
 };
 #[cfg(test)]
 pub use pid::{

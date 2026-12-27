@@ -1316,14 +1316,29 @@
                     : "控制 SVOOC 协议开关")))
     );
     setText("ppsDesc", ppsDisCap ? "控制 PPS 协议开关（默认接管恒压与闭环温控）" : "当前设备缺少 PPS_DISABLE 节点，由原厂托管");
-    setText(
-      "timerResetDesc",
-      apVphyCap
-        ? "UFCS / AP-SVOOC 降档按需复位（本机均支持）· 含 180min 兜底"
-        : (adspAssistCap
-            ? "仅 UFCS 生效（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
-            : "仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底")
-    );
+    var ufcsTrCap = d.CAPS_UFCS !== "0";
+    var apSvoocTrCap = apVphyCap && voocDisCap;
+    var trDesc;
+    if (apVphyCap) {
+      if (ufcsTrCap && apSvoocTrCap) {
+        trDesc = "UFCS / AP-SVOOC 降档按需复位（本机均支持）· 含 180min 兜底";
+      } else if (ufcsTrCap) {
+        trDesc = "仅 UFCS 生效（本机缺少 VOOC_DISABLE 节点，SVOOC 不支持）· 降档按需复位，含 180min 兜底";
+      } else if (apSvoocTrCap) {
+        trDesc = "仅 AP-SVOOC 生效（本机无 UFCS 节点）· 降档按需复位，含 180min 兜底";
+      } else {
+        trDesc = "本机暂不支持（缺少 UFCS 与 VOOC_DISABLE 节点）";
+      }
+    } else if (adspAssistCap) {
+      trDesc = ufcsTrCap
+        ? "仅 UFCS 生效（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
+        : "本机暂不支持（无 UFCS 节点且高通 ADSP SVOOC 不支持伪插拔）";
+    } else {
+      trDesc = ufcsTrCap
+        ? "仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
+        : "仅支持 UFCS 与 AP-SVOOC（本机无 UFCS 节点，暂不生效）";
+    }
+    setText("timerResetDesc", trDesc);
 
     var wiredOnline = d.WIRED_ONLINE === "1";
     var replugMask = num(d.PROTO_REPLUG_MASK, 0);

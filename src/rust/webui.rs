@@ -1251,8 +1251,10 @@ fn is_plain_sample_note(note: &str) -> bool {
     false
 }
 
-fn is_fast_chgtype_str(s: &str) -> bool {
-    matches!(s, "8" | "13" | "14" | "15")
+fn is_managed_fast_chgtype_str(s: &str) -> bool {
+    parse_i64_strict(s)
+        .and_then(crate::control::FastProto::from_chgtype)
+        .is_some()
 }
 
 fn parse_csv_init_series(note: &str) -> Option<u8> {
@@ -1493,7 +1495,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         }
         if !chgtype_s.is_empty()
             && chgtype_s != "0"
-            && (is_fast_chgtype_str(chgtype_s) || !is_fast_chgtype_str(&proto))
+            && (is_managed_fast_chgtype_str(chgtype_s) || !is_managed_fast_chgtype_str(&proto))
         {
             proto = chgtype_s.to_string();
         }

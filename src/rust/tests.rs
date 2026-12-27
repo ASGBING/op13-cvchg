@@ -15,15 +15,16 @@ use crate::control::{
     timer_reset_poll_should_break, CandidateKind, ChargePhase, Controller, CvStage, EffThresholds,
     FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
     KernelSafetyShadowTracker, LadderMode, PidState, PpsEnvContext, PpsEnvInput, RegInput,
-    StageACandidate, StageBVotes, StockCsvTracker, SustainedPeakTracker, ThermalInput,
-    ThermalState, TickObs, TrThrottleObs, TrThrottleTracker, TwoStageArbiter, VoteSource,
-    COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
-    HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
-    PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
-    PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C,
-    SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS, SUSTAINED_PEAK_WINDOW_MS,
-    TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
-    WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    StageACandidate, StageBVotes, StockCsvSample, StockCsvTracker, SustainedPeakTracker,
+    ThermalInput, ThermalState, TickObs, TrThrottleObs, TrThrottleTracker, TwoStageArbiter,
+    VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
+    HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
+    PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C,
+    SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS,
+    STOCK_CSV_QUIET_MAX_IBAT_MA, STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
+    SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA,
+    UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
     check_platform_support, detect_ufcs_pr, dt_node_enabled, find_elf64_defined_symbols,
@@ -10677,31 +10678,111 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
 
 #[test]
 fn test_stock_csv_tracker_throttle_and_triggers() {
+    let mk = |now_ms: u64, ui_soc: i64, ibat_ma: i64, discharging: bool, phase: &'static str| {
+        StockCsvSample {
+            now_ms,
+            ui_soc,
+            ibat_ma,
+            discharging,
+            phase,
+        }
+    };
+
     let mut tr = StockCsvTracker::default();
-    assert!(!tr.should_emit(0, 50, "idle"));
-    assert!(!tr.should_emit(100_000, 51, "done_full"));
+    assert!(!tr.step_tail(mk(0, 50, 1200, false, "idle")));
+    assert!(!tr.step_tail(mk(100_000, 51, 1200, false, "done_full")));
 
     tr.arm();
-    assert!(tr.should_emit(10_000, 86, "idle"));
-    tr.observe_emitted(10_000, 86, "idle");
+    assert!(tr.step_tail(mk(10_000, 86, 1400, false, "idle")));
 
     // Strictly throttled below STOCK_CSV_INTERVAL_MS when soc & phase are unchanged
-    assert!(!tr.should_emit(10_000, 86, "idle"));
-    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS - 1, 86, "idle"));
+    assert!(!tr.step_tail(mk(10_000, 86, 1400, false, "idle")));
+    assert!(!tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS - 1, 86, 1400, false, "idle")));
     // Fires exactly at STOCK_CSV_INTERVAL_MS
-    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS, 86, "idle"));
-    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS, 86, "idle");
-    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 86, "idle"));
+    assert!(tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS, 86, 1400, false, "idle")));
+    assert!(!tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 86, 1400, false, "idle")));
 
     // Fires immediately on ui_soc change even within throttle interval
-    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 87, "idle"));
-    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 87, "idle");
-    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "idle"));
+    assert!(tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 87, 1300, false, "idle")));
+    assert!(!tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, 1300, false, "idle")));
 
     // Fires immediately on phase change even within throttle interval
-    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "done_full"));
-    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "done_full");
-    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4200, 87, "done_full"));
+    assert!(tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, 800, false, "done_full")));
+    assert!(!tr.step_tail(mk(10_000 + STOCK_CSV_INTERVAL_MS + 4200, 87, 800, false, "done_full")));
+
+    // Full-charge 100% still tapering at 400mA (> 50mA) must NOT quiesce
+    let t_base = 100_000u64;
+    tr.observe_emitted(t_base, 100, "done_full");
+    for step in 1..=10u64 {
+        let t = t_base + step * STOCK_CSV_INTERVAL_MS;
+        assert!(
+            tr.step_tail(mk(t, 100, 400, false, "done_full")),
+            "active 100% trickle taper (400mA) must keep recording at step={}",
+            step
+        );
+        assert!(!tr.quiesced);
+    }
+
+    // Once current drops <= STOCK_CSV_QUIET_MAX_IBAT_MA (50mA) at 100% for STOCK_CSV_QUIET_STOP_MS (60s),
+    // tracker quiesces and stays silent across overnight plug-in (even with minor <150mA gauge jitter).
+    let t_q0 = t_base + 11 * STOCK_CSV_INTERVAL_MS;
+    assert!(tr.step_tail(mk(t_q0, 100, STOCK_CSV_QUIET_MAX_IBAT_MA, false, "done_full")));
+    assert!(!tr.quiesced);
+    // Intermediate ticks before 60s still emit at 10s cadence
+    for step in 1..=(STOCK_CSV_QUIET_STOP_MS / STOCK_CSV_INTERVAL_MS - 1) {
+        let t = t_q0 + step * STOCK_CSV_INTERVAL_MS;
+        assert!(tr.step_tail(mk(t, 100, 0, false, "done_full")));
+        assert!(!tr.quiesced);
+    }
+    // At t_q0 + 60s -> latches quiesced and suppresses further 0W rows
+    let t_stop = t_q0 + STOCK_CSV_QUIET_STOP_MS;
+    assert!(!tr.step_tail(mk(t_stop, 100, 0, false, "done_full")));
+    assert!(tr.quiesced);
+    // 7 hours overnight + minor 80mA jitter (< STOCK_CSV_RESUME_IBAT_MA) -> 0 rows!
+    for hour in 1..=7u64 {
+        let t = t_stop + hour * 3_600_000;
+        let jitter = if hour % 2 == 0 { 80 } else { 0 };
+        assert!(
+            !tr.step_tail(mk(t, 100, jitter, false, "done_full")),
+            "quiesced overnight plug-in must emit 0 rows at hour={} (ibat={})",
+            hour,
+            jitter
+        );
+    }
+
+    // Wakes immediately on real charging resumption (>= 150mA)
+    let t_wake_curr = t_stop + 8 * 3_600_000;
+    assert!(tr.step_tail(mk(t_wake_curr, 100, STOCK_CSV_RESUME_IBAT_MA, false, "done_full")));
+    assert!(!tr.quiesced);
+
+    // Re-quiesce and verify waking on SOC drop (100 -> 99)
+    assert!(tr.step_tail(mk(t_wake_curr + 10_000, 100, 0, false, "done_full")));
+    assert!(!tr.step_tail(mk(
+        t_wake_curr + 10_000 + STOCK_CSV_QUIET_STOP_MS,
+        100,
+        0,
+        false,
+        "done_full"
+    )));
+    assert!(tr.quiesced);
+    assert!(tr.step_tail(mk(
+        t_wake_curr + 20_000 + STOCK_CSV_QUIET_STOP_MS,
+        99,
+        0,
+        true,
+        "done_full"
+    )));
+    assert!(!tr.quiesced);
+
+    // Long PlcBypass gaming at 80% SOC & 0mA also quiesces after 60s and wakes on phase change
+    let t_bp = 50_000_000u64;
+    tr.observe_emitted(t_bp, 80, "bypass");
+    assert!(tr.step_tail(mk(t_bp + 10_000, 80, 0, false, "bypass")));
+    assert!(!tr.step_tail(mk(t_bp + 10_000 + STOCK_CSV_QUIET_STOP_MS, 80, 0, false, "bypass")));
+    assert!(tr.quiesced);
+    assert!(!tr.step_tail(mk(t_bp + 3_600_000, 80, 0, false, "bypass")));
+    assert!(tr.step_tail(mk(t_bp + 3_610_000, 80, 0, false, "idle")));
+    assert!(!tr.quiesced);
 }
 
 #[test]
@@ -10892,9 +10973,9 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
         &valid_csv,
         "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
          1700000200.0,init,,,,,,,start series=2S\n\
-         1700000201.0,86,4400,-5000,380,10000,14,9100,adsp_assist ceil=9100\n\
-         1700000202.0,86,4380,-1400,375,5000,14,0,ADSP_RELEASE\n\
-         1700000212.0,87,4390,-1300,370,5000,4,0,stock_tail\n",
+         1700000201.0,86,4400,5000,380,10000,14,9100,adsp_assist ceil=9100\n\
+         1700000202.0,86,4380,1400,375,5000,14,0,ADSP_RELEASE\n\
+         1700000212.0,87,4390,1300,370,5000,4,0,stock_tail\n",
     )
     .unwrap();
     let mut ctl = Controller::new(env.clone());
@@ -10907,8 +10988,8 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
     );
 
     // 6. WebUI cmd_csv_read parses >200-row ADSP + stock_tail CSV cleanly:
-    //    preserves PROTO=14 (not overwritten by trailing DCP=4), preserves ADSP_RELEASE during
-    //    160-point downsampling, handles target_ma=0 without breaking peaks/stats/PROTECT_HITS.
+    //    preserves PROTO=14 (not overwritten by trailing 5V VOOC=13 or DCP=4), preserves ADSP_RELEASE
+    //    during 160-point downsampling, handles target_ma=0 without breaking peaks/stats/PROTECT_HITS.
     let big_name = "cvchg-run-1799999916.csv";
     let mut big = String::from(
         "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1799999916.0,init,,,,,,,start series=2S\n",
@@ -10917,22 +10998,24 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
         let ceil = 9100 - ((i % 45) as i64) * 100;
         let soc = 30 + (i * 56 / 150);
         big.push_str(&format!(
-            "{}.0,{},4350,-6000,380,10000,14,{},adsp_assist ceil={}\n",
+            "{}.0,{},4350,6000,380,10000,14,{},adsp_assist ceil={}\n",
             1799999917 + i,
             soc,
             ceil,
             ceil
         ));
     }
-    big.push_str("1800000067.0,86,4400,-1500,375,5000,14,0,ADSP_RELEASE\n");
+    big.push_str("1800000067.0,86,4400,1500,375,5000,14,0,ADSP_RELEASE\n");
     for j in 0..60usize {
         let soc = (86 + (j * 14 / 59)).min(100);
         let ibat = 1400 - (j as i64) * 20;
+        let tail_ct = if j < 30 { 13 } else { 4 };
         big.push_str(&format!(
-            "{}.0,{},4450,-{},360,5000,4,0,stock_tail\n",
+            "{}.0,{},4450,{},360,5000,{},0,stock_tail\n",
             1800000077 + j * 10,
             soc,
-            ibat
+            ibat,
+            tail_ct
         ));
     }
     fs::write(env.log_dir.join(big_name), &big).unwrap();
@@ -10945,7 +11028,7 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
     assert!(wout.contains("END_SOC=100\n"), "{}", wout);
     assert!(
         wout.contains("PROTO=14\n"),
-        "trailing DCP(4) stock_tail must not overwrite session PROTO=14: {}",
+        "trailing VOOC(13)/DCP(4) stock_tail must not overwrite session PROTO=14: {}",
         wout
     );
     assert!(wout.contains("PEAK_MA=6000\n"), "{}", wout);
@@ -10955,9 +11038,22 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
         "160-point downsampling must retain ADSP_RELEASE (not crowded out by adsp_assist ceil=*)"
     );
     assert!(
-        wout.contains(",100,4450,-220,360,5000,4,0,stock_tail\n"),
+        wout.contains(",100,4450,220,360,5000,4,0,stock_tail\n"),
         "160-point downsampling must retain final 100% stock_tail row"
     );
+
+    // Pure unmanaged VOOC(13) CSV without FastProto still reports PROTO=13 cleanly
+    let vooc_only = "cvchg-run-1799999917.csv";
+    fs::write(
+        env.log_dir.join(vooc_only),
+        "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+         1799999917.0,init,,,,,,,start series=2S\n\
+         1799999918.0,50,4100,2000,320,5000,13,0,stock_tail\n",
+    )
+    .unwrap();
+    let (rc_v, wout_v) = dispatch_webui(&env, &["csv_read".into(), vooc_only.into()]);
+    assert_eq!(rc_v, 0, "{}", wout_v);
+    assert!(wout_v.contains("PROTO=13\n"), "{}", wout_v);
 
     let _ = fs::remove_dir_all(base);
 }

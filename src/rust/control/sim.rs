@@ -776,7 +776,13 @@ impl SimPlant {
                 0.0
             } else if !self.forces_active {
                 if self.soc_pct >= 99.9 {
-                    0.0
+                    // Stock charger power-path supplies idle system load from VBUS once full (net ibat = 0mA).
+                    let cp_r = if self.series == CellSeries::S1 && !(force_vbus_5v || uvlo_active) {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    (i_sys_cell_ma / cp_r).min(adapter_max_bus)
                 } else {
                     let stock_cc: f64 = if force_vbus_5v || uvlo_active { 1500.0 } else { 2000.0 };
                     let stock_cv = ((self.fv_default_mv - ocv_now).max(0.0) * 1000.0 / p_rc.total_dc_mohm())
@@ -2840,17 +2846,18 @@ fn sim_34_pps_55w_unlock_respects_night_thermal_ceiling() {
 
 #[test]
 fn sim_35_issue16_csv_tail_continuity_all_protocols_and_pure_pd_clean() {
-    // 1. Qualcomm ADSP SVOOC (PJZ110): engages AdspVoocAssist at 86%, drops to 5V at t=30s,
-    //    and charges on 5V stock tail all the way to 100%: CSV must emit ADSP_RELEASE + low-freq
-    //    `stock_tail` reaching SOC=100% without per-tick spam.
+    // 1. Qualcomm ADSP SVOOC (PJZ110): engages AdspVoocAssist at 84%, drops to 5V around ~87%
+    //    at t=8s, charges on 5V stock tail to 100%, then stays plugged in for >15min at 100%/0mA:
+    //    CSV must emit ADSP_RELEASE + low-freq `stock_tail` reaching SOC=100%, then quiesce
+    //    instead of growing unboundedly overnight.
     let mut sc_adsp = SimScenario::base_op13(14, 100_000);
     sc_adsp.model = "PJZ110";
-    sc_adsp.start_soc = 86.0;
-    sc_adsp.cell_capacity_mah = 400.0; // scaled capacity so 5V stock tail reaches 100% within 260s
-    sc_adsp.duration_s = 260.0;
+    sc_adsp.start_soc = 84.0;
+    sc_adsp.cell_capacity_mah = 400.0; // scaled capacity so 5V stock tail reaches 100% within ~200s
+    sc_adsp.duration_s = 1200.0;
     sc_adsp.disturbances.push(SimDisturbance {
-        start_s: 30.0,
-        end_s: 260.0,
+        start_s: 8.0,
+        end_s: 1200.0,
         kind: DisturbanceKind::ForceVbus5v,
     });
     let rep_adsp = run_closed_loop_sim(&sc_adsp);
@@ -2860,8 +2867,8 @@ fn sim_35_issue16_csv_tail_continuity_all_protocols_and_pure_pd_clean() {
         rep_adsp
     );
     assert!(
-        rep_adsp.stock_tail_events >= 15 && rep_adsp.stock_tail_events < rep_adsp.ticks / 2,
-        "ADSP 5V tail must write throttled low-freq stock_tail rows: {:?}",
+        rep_adsp.stock_tail_events >= 15 && rep_adsp.stock_tail_events <= 55,
+        "ADSP 5V tail must record ~87->100% then quiesce at 100%/0mA instead of flooding: {:?}",
         rep_adsp
     );
     assert_eq!(
@@ -2875,12 +2882,13 @@ fn sim_35_issue16_csv_tail_continuity_all_protocols_and_pure_pd_clean() {
         rep_adsp
     );
 
-    // 2. UFCS (15) full-charge TERMINATE -> DoneFull hold: must emit TERMINATE CSV marker
-    //    and keep recording low-freq `stock_tail` while plugged in after 100%.
+    // 2. UFCS (15) full-charge TERMINATE -> DoneFull overnight plug-in (1 hour at 100%/0mA):
+    //    must emit TERMINATE + bounded confirmation `stock_tail`, then quiesce so overnight
+    //    plug-in never inflates DURATION_S or squishes the WebUI curve.
     let mut sc_ufcs_term = SimScenario::base_op13(15, 100_000);
     sc_ufcs_term.start_soc = 98.5;
     sc_ufcs_term.cell_capacity_mah = 600.0;
-    sc_ufcs_term.duration_s = 220.0;
+    sc_ufcs_term.duration_s = 3600.0;
     let rep_ufcs_term = run_closed_loop_sim(&sc_ufcs_term);
     assert!(rep_ufcs_term.terminated, "UFCS must terminate cleanly: {:?}", rep_ufcs_term);
     assert!(
@@ -2889,8 +2897,8 @@ fn sim_35_issue16_csv_tail_continuity_all_protocols_and_pure_pd_clean() {
         rep_ufcs_term
     );
     assert!(
-        rep_ufcs_term.stock_tail_events >= 4,
-        "DoneFull hold after TERMINATE must keep low-freq stock_tail rows: {:?}",
+        rep_ufcs_term.stock_tail_events >= 4 && rep_ufcs_term.stock_tail_events <= 12,
+        "DoneFull overnight hold (3600s) must quiesce after ~60s 0mA instead of writing hundreds of rows: {:?}",
         rep_ufcs_term
     );
     assert_eq!(rep_ufcs_term.last_csv_soc, 100);

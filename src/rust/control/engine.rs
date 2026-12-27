@@ -47,6 +47,13 @@ pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
 /// Low-frequency CSV tail sampling cadence (ms) after leaving `Active` / `AdspVoocAssist`
 /// while an already-engaged charging session remains online (`Idle` or `Hold(*)`).
 pub const STOCK_CSV_INTERVAL_MS: u64 = 10_000;
+/// Sustained near-zero charging current threshold (mA) for full-charge / bypass tail quiesce.
+pub const STOCK_CSV_QUIET_MAX_IBAT_MA: i64 = 50;
+/// Hysteresis charging current threshold (mA) to un-quiesce tail CSV logging if charging resumes.
+pub const STOCK_CSV_RESUME_IBAT_MA: i64 = 150;
+/// Duration (ms) of sustained full-charge (`ui_soc >= 100`) or `bypass` quiescence before
+/// stopping periodic `stock_tail` rows (prevents overnight idle bloat & chart compression).
+pub const STOCK_CSV_QUIET_STOP_MS: u64 = 60_000;
 
 pub fn compute_failsafe_derate_cap(
     trip_ibus: i64,
@@ -460,9 +467,19 @@ pub const SHELL_GATE_OFF_01C: i64 = 350;
 pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
 pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
 
+/// Typed sample passed to `StockCsvTracker` on non-active ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StockCsvSample {
+    pub now_ms: u64,
+    pub ui_soc: i64,
+    pub ibat_ma: i64,
+    pub discharging: bool,
+    pub phase: &'static str,
+}
+
 /// Pure session-scoped tracker that keeps CSV curves continuous at low frequency after
-/// leaving `Active` / `AdspVoocAssist`, avoiding duplicate rows while never polluting
-/// unengaged 5V/PD/DCP sessions.
+/// leaving `Active` / `AdspVoocAssist`, avoiding duplicate rows, preventing overnight
+/// zero-current idle bloat, and never polluting unengaged 5V/PD/DCP sessions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StockCsvTracker {
     pub armed: bool,
@@ -470,31 +487,83 @@ pub struct StockCsvTracker {
     pub last_csv_ms: u64,
     pub last_soc: Option<i64>,
     pub last_phase: Option<&'static str>,
+    pub quiet_since_ms: Option<u64>,
+    pub quiesced: bool,
 }
 
 impl StockCsvTracker {
     pub fn arm(&mut self) {
         self.armed = true;
+        self.quiet_since_ms = None;
+        self.quiesced = false;
     }
 
     pub fn observe_emitted(&mut self, now_ms: u64, ui_soc: i64, phase: &'static str) {
+        if self.last_phase != Some(phase) {
+            self.quiet_since_ms = None;
+            self.quiesced = false;
+        }
         self.has_emitted = true;
         self.last_csv_ms = now_ms;
         self.last_soc = Some(ui_soc);
         self.last_phase = Some(phase);
     }
 
-    pub fn should_emit(&self, now_ms: u64, ui_soc: i64, phase: &'static str) -> bool {
+    /// Evaluate whether a non-active `stock_tail` row should be emitted for `s`, updating
+    /// full-charge / bypass quiescence state deterministically on virtual `s.now_ms`.
+    pub fn step_tail(&mut self, s: StockCsvSample) -> bool {
         if !self.armed {
             return false;
         }
-        if !self.has_emitted {
-            return true;
+        let phase_changed = self.last_phase != Some(s.phase);
+        let soc_changed = self.last_soc != Some(s.ui_soc);
+        let is_bypass = s.phase == "bypass";
+        let quiet_zone = s.ui_soc >= 100 || is_bypass;
+        let quiet_curr = s.discharging || s.ibat_ma <= STOCK_CSV_QUIET_MAX_IBAT_MA;
+        let active_resume = !s.discharging && s.ibat_ma >= STOCK_CSV_RESUME_IBAT_MA;
+
+        if self.quiesced {
+            let wake = phase_changed
+                || active_resume
+                || (!is_bypass && s.ui_soc < 100)
+                || (is_bypass && soc_changed);
+            if !wake {
+                return false;
+            }
+            self.quiesced = false;
+            self.quiet_since_ms = None;
         }
-        let elapsed_due = now_ms.saturating_sub(self.last_csv_ms) >= STOCK_CSV_INTERVAL_MS;
-        let soc_changed = self.last_soc != Some(ui_soc);
-        let phase_changed = self.last_phase != Some(phase);
-        elapsed_due || soc_changed || phase_changed
+
+        if phase_changed {
+            self.quiet_since_ms = None;
+        }
+
+        if quiet_zone && quiet_curr {
+            match self.quiet_since_ms {
+                None => self.quiet_since_ms = Some(s.now_ms),
+                Some(since) => {
+                    if s.now_ms.saturating_sub(since) >= STOCK_CSV_QUIET_STOP_MS {
+                        self.quiesced = true;
+                        if phase_changed || soc_changed {
+                            self.observe_emitted(s.now_ms, s.ui_soc, s.phase);
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        } else {
+            self.quiet_since_ms = None;
+        }
+
+        let due = !self.has_emitted
+            || s.now_ms.saturating_sub(self.last_csv_ms) >= STOCK_CSV_INTERVAL_MS
+            || soc_changed
+            || phase_changed;
+        if due {
+            self.observe_emitted(s.now_ms, s.ui_soc, s.phase);
+        }
+        due
     }
 }
 
@@ -1108,27 +1177,35 @@ impl ControlEngine {
         }
         let phase = self.phase_name();
         let ui_soc = self.batt.ui_soc;
+        let is_controlling = matches!(
+            self.phase,
+            ChargePhase::Active(_) | ChargePhase::AdspVoocAssist(_)
+        );
+        if is_controlling {
+            self.session.csv_tail.quiet_since_ms = None;
+            self.session.csv_tail.quiesced = false;
+        }
         if ev.iter().any(|e| matches!(e, TickEvent::Csv(_))) {
             self.session
                 .csv_tail
                 .observe_emitted(obs.now_ms, ui_soc, phase);
             return;
         }
-        if matches!(
-            self.phase,
-            ChargePhase::Active(_) | ChargePhase::AdspVoocAssist(_)
-        ) {
+        if is_controlling {
             return;
         }
         let online = self.batt.wired_online == 1 || obs.usb_online == Some(true);
         if !online {
             return;
         }
-        if self.session.csv_tail.should_emit(obs.now_ms, ui_soc, phase) {
+        if self.session.csv_tail.step_tail(StockCsvSample {
+            now_ms: obs.now_ms,
+            ui_soc,
+            ibat_ma: self.batt.ibat_ma,
+            discharging: self.batt.discharging,
+            phase,
+        }) {
             self.csv(ev, "stock_tail");
-            self.session
-                .csv_tail
-                .observe_emitted(obs.now_ms, ui_soc, phase);
         }
     }
 
