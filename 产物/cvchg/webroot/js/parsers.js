@@ -682,6 +682,16 @@
     return raw;
   }
 
+  function formatEffShutdown(d) {
+    var s = d || {};
+    var eff = num(s.UV_EFF_SHUTDOWN_MV, 0);
+    if (eff <= 0) eff = num(s.UV_VBAT_UV_MV, 0);
+    if (eff <= 0) return "—";
+    var uv = getUvInfo(s);
+    if (uv.active) return eff + " mV · 已解容";
+    return eff + " mV";
+  }
+
   function formatOrigDdrc(d) {
     var s = d || {};
     var v0 = num(s.UV_ORIG_VBAT0_MV, 0);
@@ -767,6 +777,7 @@
     niceCeil: niceCeil,
     tempBucketDomain: tempBucketDomain,
     friendlyNote: friendlyNote,
+    formatEffShutdown: formatEffShutdown,
     formatOrigDdrc: formatOrigDdrc,
     formatBattCapacity: formatBattCapacity,
     formatBattCycle: formatBattCycle,

@@ -354,7 +354,12 @@ test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect m
   assert.notEqual(sigReady, sigTarget);
 });
 
-test("overview battery formatters (formatOrigDdrc, formatBattCapacity, formatBattCycle)", () => {
+test("overview battery formatters (formatEffShutdown, formatOrigDdrc, formatBattCapacity, formatBattCycle)", () => {
+  assert.equal(P.formatEffShutdown({ UV_SUPPORTED: "1", UV_ACTIVE: "1", UV_EFF_SHUTDOWN_MV: "2800" }), "2800 mV · 已解容");
+  assert.equal(P.formatEffShutdown({ UV_SUPPORTED: "1", UV_ACTIVE: "0", UV_EFF_SHUTDOWN_MV: "3200" }), "3200 mV");
+  assert.equal(P.formatEffShutdown({ UV_EFF_SHUTDOWN_MV: "0", UV_VBAT_UV_MV: "3100" }), "3100 mV");
+  assert.equal(P.formatEffShutdown({}), "—");
+
   assert.equal(P.formatOrigDdrc({ UV_ORIG_VBAT0_MV: "3200", UV_ORIG_VBAT1_MV: "3250" }), "3200 / 3250 mV");
   assert.equal(P.formatOrigDdrc({ UV_FRESH_V0_MV: "3000", UV_FRESH_V1_MV: "3060" }), "3000 / 3060 mV");
   assert.equal(P.formatOrigDdrc({ UV_ORIG_VBAT0_MV: "3100", UV_ORIG_VBAT1_MV: "0" }), "3100 mV");

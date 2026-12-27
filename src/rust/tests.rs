@@ -8779,6 +8779,22 @@ fn test_batt_cycle_export_and_waiting_hv_phase_label() {
     assert!(recon2.contains("ps_battery_cycle_count=412\n"), "{}", recon2);
     assert!(recon2.contains("blog_cycle=NA\n"), "{}", recon2);
 
+    // 2b. battery_cc takes priority over battery_log chg_cycle (guards against fake 0 on wireless-debug dev units)
+    fs::write(
+        &env.head_file,
+        ",batt_temp,shell_temp,vbat_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,wired_vbus_mv,chg_cycle,batt_rm,batt_fcc,batt_soh\n",
+    )
+    .unwrap();
+    fs::write(
+        &env.content_file,
+        ",380,380,4340,300,90,90,0,0,14,0,4390,4830,90\n",
+    )
+    .unwrap();
+    fs::write(env.batt_dir.join("battery_cc"), "344\n").unwrap();
+    let (rc2b, st2b) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc2b, 0);
+    assert!(st2b.contains("BATT_CYCLE=344\n"), "{}", st2b);
+
     // 3. Issue #10 PLK110 5V UFCS trickle phase classification (waiting_hv vs idle)
     assert_eq!(classify_idle_phase(1, 15, 5189), "waiting_hv");
     assert_eq!(classify_idle_phase(1, 8, 5050), "waiting_hv");

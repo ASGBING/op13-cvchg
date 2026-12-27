@@ -225,14 +225,12 @@ pub fn cmd_status(env: &SysEnv) -> String {
     };
     let (batt_real_fcc, batt_real_fcc_src) = read_real_fcc(env, (batt_fcc > 0).then_some(batt_fcc));
     let batt_real_fcc_str = batt_real_fcc.map_or_else(String::new, |v| v.to_string());
-    let batt_cycle_opt = batt_cycle
+    let batt_cycle_opt = read_trimmed(&env.batt_dir.join("battery_cc"))
+        .and_then(|s| parse_i64_strict(&s))
+        .filter(|&v| v >= 0)
+        .or(batt_cycle)
         .or_else(|| {
             read_trimmed(&env.ps_batt_dir.join("cycle_count"))
-                .and_then(|s| parse_i64_strict(&s))
-                .filter(|&v| v >= 0)
-        })
-        .or_else(|| {
-            read_trimmed(&env.batt_dir.join("battery_cc"))
                 .and_then(|s| parse_i64_strict(&s))
                 .filter(|&v| v >= 0)
         });

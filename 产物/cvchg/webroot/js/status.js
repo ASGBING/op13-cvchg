@@ -296,6 +296,7 @@
     var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
     var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || P.num(d.THERMAL_PRED, 0) !== 0);
     U.setText("thermalPred", hasThermalPred ? (P.num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—");
+    U.setText("effShutdownVal", P.formatEffShutdown(d));
     U.setText("origDdrcVal", P.formatOrigDdrc(d));
     U.setText("battCapVal", P.formatBattCapacity(d));
     U.setText("battCycleVal", P.formatBattCycle(d));
