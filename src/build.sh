@@ -365,13 +365,13 @@ verify_webui_invariants() {
         exit 1
     fi
 
-    # 1. 纯逻辑模块不变量：constants.js / parsers.js 严禁 DOM / ksu / storage 依赖
+    # 1. 纯逻辑模块不变量：constants.js / parsers.js 严禁 DOM / ksu / storage 及反向依赖非纯模块
     local pure_js f hits
     for pure_js in "$js_dir/constants.js" "$js_dir/parsers.js"; do
         [ -f "$pure_js" ] || { echo "WebUI 门禁失败: 缺少纯模块 $pure_js" >&2; exit 1; }
-        hits="$(sed 's|//.*||' "$pure_js" | grep -nE '\b(document|localStorage|sessionStorage|navigator)\b|\bwindow\.ksu\b' || true)"
+        hits="$(sed 's|//.*||' "$pure_js" | grep -nE '\b(document|window|localStorage|sessionStorage|navigator|ksu)\b|CVCHG\.(state|bridge|ui|csv|adv|tuning|status|main)' || true)"
         if [ -n "$hits" ]; then
-            echo "WebUI 门禁失败: 纯模块 $(basename "$pure_js") 禁止 DOM / Bridge / Storage 依赖:" >&2
+            echo "WebUI 门禁失败: 纯模块 $(basename "$pure_js") 禁止 DOM / Bridge / Storage 或非纯模块依赖:" >&2
             printf '%s\n' "$hits" >&2
             fail=1
         fi
@@ -407,6 +407,9 @@ verify_webui_invariants() {
         if [ -d "$REPO_ROOT/src/webui_tests" ]; then
             node --test "$REPO_ROOT"/src/webui_tests/*.test.js
         fi
+    elif [ "${CI:-}" = "true" ] || [ "$DO_WEBUI_CHECK" = "1" ]; then
+        echo "WebUI 门禁失败: 未找到 node（CI / --webui-check 下禁止静默跳过 JS 语法与单测校验）" >&2
+        exit 1
     else
         echo "[WARN] 宿主机未安装 node，跳过 WebUI JS 语法与单测校验" >&2
     fi
