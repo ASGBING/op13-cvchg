@@ -322,6 +322,7 @@ verify_rust_arch_invariants() {
         "$REPO_ROOT/src/rust/control/proto.rs"
         "$REPO_ROOT/src/rust/control/arbiter.rs"
         "$REPO_ROOT/src/rust/control/thermal.rs"
+        "$REPO_ROOT/src/rust/uv_unlock/policy.rs"
     )
     local f hits
     for f in "${pure_files[@]}"; do

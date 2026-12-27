@@ -12,7 +12,7 @@ use crate::sys::{
     clear_all_forces, clear_control_forces, clear_kernel_hooks, find_module_pids,
     find_module_pids_fast, format_compact_ts, format_ymd_hms, ht_hold_clear, kill_module_procs,
     parse_u64_strict, read_full, read_trimmed, shell_temp_inject_clear, sync_plc_force_buck,
-    SysEnv, VOT_NODES,
+    SysEnv, SHUTDOWN_VOT_NODES, VOT_NODES,
 };
 
 use super::csv::{emit_csv_list_body, validate_csv_name};
@@ -30,6 +30,11 @@ fn emit_nodes_body(env: &SysEnv) -> String {
             nodes.insert(pos + 1, "VOOC_CURR");
         } else {
             nodes.push("VOOC_CURR");
+        }
+    }
+    for &sd in SHUTDOWN_VOT_NODES {
+        if env.vot_dir.join(sd).is_dir() && !nodes.contains(&sd) {
+            nodes.push(sd);
         }
     }
     for &v in &nodes {

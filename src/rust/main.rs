@@ -12,6 +12,7 @@ mod power;
 mod service;
 mod sys;
 mod units;
+mod uv_unlock;
 mod webui;
 
 use std::process::ExitCode;

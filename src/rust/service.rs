@@ -1111,6 +1111,10 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     if let Some(warn) = cfg0.above_device_fv_warning(&policy0) {
         append_log(&log_path, &warn);
     }
+    let uv_boot_msg = crate::uv_unlock::sync_on_boot(&env, cfg0.uv_config(), &SVC_STOP);
+    if uv_boot_msg != "disabled" {
+        append_log(&log_path, &format!("uv_unlock boot sync: {}", uv_boot_msg));
+    }
     let boot_batt = read_battery_log(&env);
     let boot_bt = boot_batt.as_ref().map(|b| b.batt_temp);
     let boot_ct = boot_batt.as_ref().map(|b| b.charge_type).filter(|&ct| ct > 0);
@@ -1390,6 +1394,7 @@ pub fn run_uninstall(env: SysEnv) -> i32 {
     }
     clear_all_forces(&env, false);
     let _ = sync_plc_force_buck(&env, false);
+    let _ = crate::uv_unlock::cleanup_on_uninstall(&env);
     ht_hold_clear(&env);
     cleanup_transient_files(&env, true);
     0
@@ -1400,6 +1405,7 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_dir_all(logs.join(".cvchg.lock"));
     let _ = fs::remove_dir_all(logs.join(".service.lock"));
     let _ = fs::remove_dir_all(logs.join(".conf.lock"));
+    let _ = fs::remove_dir_all(logs.join(".uv.lock"));
     let _ = fs::remove_file(logs.join(".thermal"));
     let _ = fs::remove_file(logs.join(".state"));
     let _ = fs::remove_file(logs.join(".shell_inject"));
@@ -1411,6 +1417,7 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_file(logs.join(".voocphy_support"));
     let _ = fs::remove_file(logs.join(".ufcs_pr"));
     let _ = fs::remove_file(logs.join(".dt_chg_fv"));
+    let _ = fs::remove_file(logs.join(".dt_ddrc"));
     let _ = fs::remove_file(env.session_adv_file());
     let _ = fs::remove_file(env.ko_last_err_file());
     if include_ko_guard {

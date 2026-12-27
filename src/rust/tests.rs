@@ -642,6 +642,8 @@ fn make_temp_env(name: &str) -> (PathBuf, SysEnv) {
         ps_batt_dir,
         dt_root,
         osrelease_file,
+        policy_xml: base.join("policy.xml"),
+        modules_root: base.join("modules_root"),
         dry_run: false,
         env_overrides: SysEnvOverrides::all(),
     };
@@ -2166,6 +2168,9 @@ fn test_op13_pjz110_snapshot_zero_regression() {
             "CFG_GAUGE_RATE=1000\n",
             "CFG_VOTABLE_DIV=1\n",
             "CFG_CELL_SERIES=0\n",
+            "CFG_UV_UNLOCK_ENABLE=0\n",
+            "CFG_UV_TARGET_MV=0\n",
+            "CFG_UV_NO_SUPER_PS=1\n",
         )
     );
 
@@ -2284,6 +2289,22 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "CAPS_PPS_DISABLE=1\n",
         "CAPS_SHELL_INJECT=1\n",
         "CAPS_PLC_BUCK=1\n",
+        "UV_SUPPORTED=0\n",
+        "UV_UNSUPPORTED_REASON=no_votable\n",
+        "UV_CONFLICT=none\n",
+        "UV_UV_THR_MV=0\n",
+        "UV_FRESH_V0_MV=0\n",
+        "UV_FRESH_V1_MV=0\n",
+        "UV_MIN_MV=0\n",
+        "UV_MAX_MV=0\n",
+        "UV_DEFAULT_TARGET_MV=0\n",
+        "UV_ACTIVE=0\n",
+        "UV_TARGET_EFF_MV=0\n",
+        "UV_EFF_SHUTDOWN_MV=0\n",
+        "UV_ORIG_VBAT0_MV=0\n",
+        "UV_VBAT_UV_MV=0\n",
+        "UV_POLICY_APPLIED=0\n",
+        "UV_POLICY_WARN=\n",
     );
     let expected_full = format!("{}{}{}", expected_prefix, cfg.emit_cfg_kv(), expected_suffix);
     assert_eq!(status, expected_full);
@@ -11208,4 +11229,694 @@ fn test_issue16_active_protos_terminate_tr_grace_plc_and_no_active_duplication()
     assert_eq!(rp_tail.len(), 1);
     assert_eq!(rp_tail[0].note, "stock_tail");
     assert_eq!(rp_tail[0].target_ma, 0);
+}
+
+// ============================================================================
+// Mode A1 Shutdown-Voltage Unlock (`uv_unlock`) Test Suite
+// ============================================================================
+
+fn uv_be_u32s(vals: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn uv_be_i32s(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn uv_be_rows(rows: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * 16);
+    for &(a, b, c, d) in rows {
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+        out.extend_from_slice(&c.to_be_bytes());
+        out.extend_from_slice(&d.to_be_bytes());
+    }
+    out
+}
+
+fn install_op13_ddrc_fixture(env: &SysEnv) {
+    let gauge = env.dt_root.join("soc/oplus,mms_gauge");
+    let sil = gauge.join("silicon_p_770");
+    let ddrc = sil.join("ddrc_strategy");
+    fs::create_dir_all(ddrc.join("strategy_ratio_range_min")).unwrap();
+    fs::create_dir_all(ddrc.join("strategy_ratio_range_mid_low")).unwrap();
+    fs::create_dir_all(ddrc.join("strategy_ratio_range_mid")).unwrap();
+    fs::write(sil.join("deep_spec,uv_thr"), uv_be_u32s(&[2800])).unwrap();
+    fs::write(ddrc.join("oplus,ratio_range"), uv_be_u32s(&[20, 30, 50, 70, 90])).unwrap();
+    fs::write(ddrc.join("oplus,temp_range"), uv_be_i32s(&[-50, 100, 350])).unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_min/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3100, 3100, 0), (15, 3000, 3060, 1), (500, 3100, 3100, 2)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_mid_low/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3000, 3060, 0), (15, 3000, 3060, 1), (300, 3050, 3100, 2)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_mid/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3000, 3060, 0), (100, 3100, 3150, 1), (300, 3200, 3250, 2)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_mid/strategy_temp_cold"),
+        uv_be_rows(&[(0, 2800, 3000, 0), (300, 2950, 3050, 1)]),
+    )
+    .unwrap();
+
+    // Top-level decoy table that MUST be ignored when battery_type="silicon_p_770" matches.
+    let decoy = gauge.join("ddrc_strategy");
+    fs::create_dir_all(decoy.join("strategy_ratio_range_min")).unwrap();
+    fs::write(decoy.join("oplus,ratio_range"), uv_be_u32s(&[20, 30, 50, 70, 90])).unwrap();
+    fs::write(decoy.join("oplus,temp_range"), uv_be_i32s(&[-50, 100, 350])).unwrap();
+    fs::write(
+        decoy.join("strategy_ratio_range_min/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3300, 3350, 0)]),
+    )
+    .unwrap();
+
+    fs::write(env.batt_dir.join("battery_type"), "silicon_p_770\n").unwrap();
+    fs::write(env.batt_dir.join("vbat_uv"), "3200\n").unwrap();
+    fs::write(env.batt_dir.join("battery_cc"), "344\n").unwrap();
+    let common = env.common_dir();
+    fs::write(common.join("deep_dischg_counts"), "1758\n").unwrap();
+    fs::write(common.join("deep_dischg_count_cali"), "0\n").unwrap();
+    fs::write(env.ps_batt_dir.join("temp"), "280\n").unwrap();
+    fs::write(env.ps_batt_dir.join("voltage_now"), "3850000\n").unwrap();
+
+    for name in [
+        crate::uv_unlock::VOT_GAUGE_SHUTDOWN,
+        crate::uv_unlock::VOT_TARGET_SHUTDOWN,
+        "GAUGE_TERM_VOLTAGE",
+    ] {
+        let dir = env.vot_dir.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("force_active"), "0\n").unwrap();
+        fs::write(dir.join("force_val"), "0\n").unwrap();
+        fs::write(
+            dir.join("status"),
+            format!(
+                "{n}: SPEC_VOTER:\t\ten=1 v=2800\n\
+                 {n}: DEEP_COUNT_VOTER:\ten=1 v=3200\n\
+                 {n}: effective=DEEP_COUNT_VOTER type=Max v=3200\n",
+                n = name
+            ),
+        )
+        .unwrap();
+    }
+    let _ = fs::remove_file(env.dt_ddrc_cache_file());
+}
+
+#[test]
+fn test_uv_dt_ddrc_4band_decoy_6band_mtk_and_poison_guards() {
+    use crate::uv_unlock::dt::{
+        eval_ddrc_with_spec, parse_ddrc_table, probe_dt_spec, DdrcEvalInput,
+    };
+
+    let (base, env) = make_temp_env("uv_dt_4band");
+    install_op13_ddrc_fixture(&env);
+
+    let spec = probe_dt_spec(&env.dt_root, Some("silicon_p_770")).unwrap();
+    assert_eq!(spec.uv_thr_mv, Some(CellMv(2800)));
+    assert_eq!(spec.fresh_vbat0_mv, CellMv(3000));
+    assert_eq!(spec.fresh_vbat1_mv, CellMv(3060));
+    assert!(!spec.is_top_level);
+
+    // cc=344, counts=1758 -> ratio=51 (mid) -> 3200 / 3250
+    let ev1 = eval_ddrc_with_spec(
+        &spec,
+        DdrcEvalInput {
+            counts: 1758,
+            cc: 344,
+            cali: 0,
+            temp_01c: Some(280),
+        },
+    )
+    .unwrap();
+    assert_eq!(ev1.region, 3);
+    assert_eq!((ev1.vbat0_mv, ev1.vbat1_mv), (CellMv(3200), CellMv(3250)));
+
+    // cc=395, counts=1964 -> ratio=49 (mid_low) -> 3050 / 3100
+    let ev2 = eval_ddrc_with_spec(
+        &spec,
+        DdrcEvalInput {
+            counts: 1964,
+            cc: 395,
+            cali: 0,
+            temp_01c: Some(331),
+        },
+    )
+    .unwrap();
+    assert_eq!(ev2.region, 2);
+    assert_eq!((ev2.vbat0_mv, ev2.vbat1_mv), (CellMv(3050), CellMv(3100)));
+
+    // Negative cold temperature -6.0°C (-60 <= -50 -> cold)
+    let ev3 = eval_ddrc_with_spec(
+        &spec,
+        DdrcEvalInput {
+            counts: 1758,
+            cc: 344,
+            cali: 0,
+            temp_01c: Some(-60),
+        },
+    )
+    .unwrap();
+    assert_eq!(ev3.temp_idx, 0);
+    assert_eq!(ev3.vbat0_mv, CellMv(2950));
+
+    // Mismatched battery_type fails closed
+    assert!(probe_dt_spec(&env.dt_root, Some("wrong_batt")).is_err());
+
+    // Poison guards
+    assert!(parse_ddrc_table(&[]).is_err());
+    assert!(parse_ddrc_table(&[0u8; 12]).is_err());
+    assert!(parse_ddrc_table(&uv_be_rows(&[(10, 3000, 3060, 0)])).is_err());
+    assert!(
+        parse_ddrc_table(&uv_be_rows(&[(0, 3000, 3060, 0), (100, 3100, 3150, 1), (50, 3200, 3250, 2)]))
+            .is_err()
+    );
+    assert!(parse_ddrc_table(&uv_be_rows(&[(0, 1500, 3060, 0)])).is_err());
+    assert!(
+        eval_ddrc_with_spec(
+            &spec,
+            DdrcEvalInput {
+                counts: 1_000_001,
+                cc: 10,
+                cali: 0,
+                temp_01c: Some(250),
+            }
+        )
+        .is_err()
+    );
+
+    // MediaTek layout: top-level `dt_root/oplus,mms_gauge` (not under `soc/`), 6-band, 1x scale,
+    // and disabled `soc/oplus,mms_gauge` overlay properly skipped.
+    let (base2, env2) = make_temp_env("uv_dt_mtk_6band");
+    let dis_soc = env2.dt_root.join("soc/oplus,mms_gauge");
+    fs::create_dir_all(dis_soc.join("ddrc_strategy")).unwrap();
+    fs::write(dis_soc.join("status"), b"disabled\0").unwrap();
+
+    let mtk_gauge = env2.dt_root.join("oplus,mms_gauge");
+    let ddrc6 = mtk_gauge.join("ddrc_strategy");
+    fs::create_dir_all(ddrc6.join("strategy_ratio_range_min")).unwrap();
+    fs::create_dir_all(ddrc6.join("strategy_ratio_range_high")).unwrap();
+    fs::write(mtk_gauge.join("deep_spec,uv_thr"), uv_be_u32s(&[2500])).unwrap();
+    fs::write(ddrc6.join("oplus,ratio_range"), uv_be_u32s(&[2, 3, 5, 7, 9])).unwrap();
+    fs::write(
+        ddrc6.join("oplus,temp_range"),
+        uv_be_i32s(&[-100, 0, 100, 200, 350]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc6.join("strategy_ratio_range_min/strategy_temp_4"),
+        uv_be_rows(&[(0, 2500, 2700, 0), (500, 2700, 2700, 1)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc6.join("strategy_ratio_range_high/strategy_temp_4"),
+        uv_be_rows(&[(0, 2700, 2850, 0), (300, 3100, 3100, 1)]),
+    )
+    .unwrap();
+
+    let spec6 = probe_dt_spec(&env2.dt_root, Some("silicon_9000")).unwrap();
+    assert!(spec6.is_top_level);
+    assert_eq!(spec6.uv_thr_mv, Some(CellMv(2500)));
+    assert_eq!(
+        (spec6.fresh_vbat0_mv, spec6.fresh_vbat1_mv),
+        (CellMv(2500), CellMv(2700))
+    );
+    // 1x scale: counts=100, cc=10 -> ratio=10 >= 9 -> region=5 (high)
+    let ev6 = eval_ddrc_with_spec(
+        &spec6,
+        DdrcEvalInput {
+            counts: 100,
+            cc: 10,
+            cali: 0,
+            temp_01c: Some(250),
+        },
+    )
+    .unwrap();
+    assert_eq!(ev6.region, 5);
+    assert_eq!(ev6.temp_name, "strategy_temp_4");
+    assert_eq!((ev6.vbat0_mv, ev6.vbat1_mv), (CellMv(2700), CellMv(2850)));
+
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base2);
+}
+
+#[test]
+fn test_uv_policy_derivation_all_silicon_tiers_and_cache_roundtrip() {
+    use crate::uv_unlock::policy::{derive_uv_policy, DtDdrcSummary};
+
+    // Non-DDRC (graphite / tablet) fails closed
+    assert_eq!(derive_uv_policy(DtDdrcSummary::default()), None);
+
+    // All 5 audited OPlus silicon-carbon uv_thr tiers -> exact min_mv + conservative default_target
+    let cases = [
+        (2450, 2750, 2750, 2450, 2750, 2450), // K15 Pro+ / Find X10 E
+        (2500, 2500, 2700, 2500, 2700, 2500), // Find X9 / X10 / Canoe
+        (2750, 2750, 2900, 2750, 2900, 2750), // OP15 / Ace 6 / 15T
+        (2800, 3000, 3060, 2800, 3060, 2800), // OP13
+        (3000, 3000, 3060, 2800, 3060, 3000), // Early Si-C (GT7 Pro / Ace 5 Pro / Find X8)
+    ];
+    for (uv, f0, f1, exp_min, exp_max, exp_def) in cases {
+        let sum = DtDdrcSummary {
+            has_ddrc: true,
+            uv_thr_mv: Some(CellMv(uv)),
+            fresh_vbat0_mv: Some(CellMv(f0)),
+            fresh_vbat1_mv: Some(CellMv(f1)),
+        };
+        let line = sum.to_cache_line();
+        assert_eq!(DtDdrcSummary::from_cache_line(&line), Some(sum));
+        let pol = derive_uv_policy(sum).expect("valid silicon-carbon tier");
+        assert_eq!(pol.min_mv, CellMv(exp_min), "uv={}", uv);
+        assert_eq!(pol.max_mv, CellMv(exp_max), "uv={}", uv);
+        assert_eq!(pol.default_target, CellMv(exp_def), "uv={}", uv);
+    }
+
+    let neg = DtDdrcSummary::default();
+    assert_eq!(
+        DtDdrcSummary::from_cache_line(&neg.to_cache_line()),
+        Some(neg)
+    );
+}
+
+#[test]
+fn test_uv_pure_decision_guards_low_voltage_conflict_and_raising_threshold() {
+    use crate::uv_unlock::policy::{
+        decide_uv_hw, parse_shutdown_status, DesiredUvHw, UvCapState, UvConfig, UvConflict,
+        UvDecisionError, UvObs, UvPolicy, UvUnsupportedReason, UvVotableSnap,
+    };
+
+    let pol = UvPolicy {
+        uv_thr: CellMv(2800),
+        fresh_vbat0: CellMv(3000),
+        fresh_vbat1: CellMv(3060),
+        min_mv: CellMv(2800),
+        max_mv: CellMv(3060),
+        default_target: CellMv(2800),
+    };
+    let status = parse_shutdown_status(
+        "GAUGE_SHUTDOWN_VOLTAGE: SPEC_VOTER:\t\ten=1 v=2800\n\
+         GAUGE_SHUTDOWN_VOLTAGE: DEEP_COUNT_VOTER:\ten=1 v=3200\n\
+         GAUGE_SHUTDOWN_VOLTAGE: DISABLED_VOTER:\ten=0 v=3500\n\
+         GAUGE_SHUTDOWN_VOLTAGE: effective=DEBUG_FORCE_CLIENT type=Max v=2800\n",
+    );
+    assert_eq!(status.spec_val, Some(2800));
+    assert_eq!(status.deep_count_val, Some(3200));
+    assert_eq!(status.effective_val, Some(2800));
+
+    let obs_active_lowv = UvObs {
+        gauge_shutdown: UvVotableSnap {
+            exists: true,
+            force_active: true,
+            force_val: 2800,
+            status,
+        },
+        target_shutdown_exists: true,
+        target_shutdown_forced: true,
+        vbat_now: Some(CellMv(2950)),
+        vbat_uv: Some(CellMv(2800)),
+        orig_vbat0_dt: None,
+        policy_applied: false,
+    };
+
+    // 1. Conflict blocks enable AND returns NoOp on disable (never clears uvctl's votables!)
+    assert_eq!(
+        decide_uv_hw(
+            UvCapState::Conflict(UvConflict::Uvctl),
+            UvConfig {
+                enable: true,
+                target_mv: 2800,
+                no_super_ps: true,
+            },
+            &obs_active_lowv,
+            false,
+        ),
+        Err(UvDecisionError::ConflictModule(UvConflict::Uvctl))
+    );
+    assert_eq!(
+        decide_uv_hw(
+            UvCapState::Conflict(UvConflict::Uvctl),
+            UvConfig {
+                enable: false,
+                target_mv: 0,
+                no_super_ps: true,
+            },
+            &obs_active_lowv,
+            false,
+        ),
+        Ok(DesiredUvHw::NoOp)
+    );
+
+    // 2. Unsupported fails closed on enable, NoOp on disable
+    assert_eq!(
+        decide_uv_hw(
+            UvCapState::Unsupported(UvUnsupportedReason::NoDdrcTable),
+            UvConfig {
+                enable: true,
+                target_mv: 0,
+                no_super_ps: false,
+            },
+            &obs_active_lowv,
+            false,
+        ),
+        Err(UvDecisionError::Unsupported(
+            UvUnsupportedReason::NoDdrcTable
+        ))
+    );
+
+    // 3. Disabling at 2950 mV when vendor threshold is 3200 mV (need >= 3250) -> blocked!
+    let err_dis = decide_uv_hw(
+        UvCapState::Ready(pol),
+        UvConfig {
+            enable: false,
+            target_mv: 0,
+            no_super_ps: true,
+        },
+        &obs_active_lowv,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_dis.code(), "uv_low_voltage");
+
+    // 4. Raising target from 2800 -> 3000 at 2950 mV (need >= 3050) -> blocked!
+    let err_raise = decide_uv_hw(
+        UvCapState::Ready(pol),
+        UvConfig {
+            enable: true,
+            target_mv: 3000,
+            no_super_ps: false,
+        },
+        &obs_active_lowv,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_raise.code(), "uv_low_voltage");
+
+    // 5. Explicit allow_low_volt=true allows disabling
+    assert_eq!(
+        decide_uv_hw(
+            UvCapState::Ready(pol),
+            UvConfig {
+                enable: false,
+                target_mv: 0,
+                no_super_ps: true,
+            },
+            &obs_active_lowv,
+            true,
+        ),
+        Ok(DesiredUvHw::Disabled {
+            clear_shutdown_votables: true,
+            restore_super_ps: false,
+        })
+    );
+}
+
+#[test]
+fn test_uv_webui_set_conf_low_volt_guard_reset_and_charging_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (base, env) = make_temp_env("uv_e2e_a1");
+    install_op13_ddrc_fixture(&env);
+
+    // 1. Initial status: supported=1, active=0, stock orig=3200
+    let (rc, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st.contains("UV_SUPPORTED=1\n"), "got: {}", st);
+    assert!(st.contains("UV_MIN_MV=2800\n"));
+    assert!(st.contains("UV_MAX_MV=3060\n"));
+    assert!(st.contains("UV_ACTIVE=0\n"));
+    assert!(st.contains("UV_ORIG_VBAT0_MV=3200\n"));
+
+    // 2. Out-of-range target rejected before writing cvchg.conf
+    let (rc_bad, out_bad) = dispatch_webui(
+        &env,
+        &[
+            "set_conf".into(),
+            "UV_UNLOCK_ENABLE=1".into(),
+            "UV_TARGET_MV=2500".into(),
+        ],
+    );
+    assert_eq!(rc_bad, 1);
+    assert!(out_bad.contains("CODE=uv_target_out_of_range"));
+    assert_eq!(load_config_and_policy(&env).0.uv_unlock_enable, 0);
+
+    // 3. Valid Mode A1 activation (UV_NO_SUPER_PS=0 to avoid invoking host `su` in unit tests)
+    let (rc_on, out_on) = dispatch_webui(
+        &env,
+        &[
+            "set_conf".into(),
+            "UV_UNLOCK_ENABLE=1".into(),
+            "UV_TARGET_MV=2800".into(),
+            "UV_NO_SUPER_PS=0".into(),
+        ],
+    );
+    assert_eq!(rc_on, 0, "enable failed: {}", out_on);
+    let gsd = env.vot_dir.join(crate::uv_unlock::VOT_GAUGE_SHUTDOWN);
+    let tsd = env.vot_dir.join(crate::uv_unlock::VOT_TARGET_SHUTDOWN);
+    let gtm = env.vot_dir.join("GAUGE_TERM_VOLTAGE");
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_val")).unwrap().trim(),
+        "2800"
+    );
+    assert_eq!(
+        fs::read_to_string(tsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(tsd.join("force_val")).unwrap().trim(),
+        "2800"
+    );
+    // Mode A1 MUST NEVER touch GAUGE_TERM_VOLTAGE (strictly zero gauge chip writes)
+    assert_eq!(
+        fs::read_to_string(gtm.join("force_active")).unwrap().trim(),
+        "0"
+    );
+    // force_active permission restored to 0444
+    let mode = fs::metadata(gsd.join("force_active"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444);
+
+    // 4. Charging lifecycle operations MUST NEVER disturb Mode A1 shutdown votables
+    clear_control_forces(&env, false);
+    clear_all_forces(&env, false);
+    let (rc_sc, _) = dispatch_webui(&env, &["stop_and_clear".into()]);
+    assert_eq!(rc_sc, 0);
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_val")).unwrap().trim(),
+        "2800"
+    );
+    assert_eq!(
+        fs::read_to_string(tsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+
+    // 5. `webui nodes` & `recon` include shutdown votable & [UV_SHUTDOWN]
+    let (rc_n, nodes_out) = dispatch_webui(&env, &["nodes".into()]);
+    assert_eq!(rc_n, 0);
+    assert!(nodes_out.contains("FAV=GAUGE_SHUTDOWN_VOLTAGE|1|2800\n"));
+    let recon = run_recon(&env);
+    assert!(recon.contains("[UV_SHUTDOWN]\n"));
+    assert!(recon.contains("uv_supported=1 reason=none conflict=none\n"));
+    assert!(recon.contains("ddrc_eval: node=silicon_p_770 ratio=51"));
+
+    // 6. Low battery voltage (2950mV < 3200+50) blocks BOTH disabling & reset_conf, preserving cvchg.conf
+    fs::write(env.ps_batt_dir.join("voltage_now"), "2950000\n").unwrap();
+    let (rc_low, out_low) = dispatch_webui(
+        &env,
+        &["set_conf".into(), "UV_UNLOCK_ENABLE=0".into()],
+    );
+    assert_eq!(rc_low, 1);
+    assert!(out_low.contains("CODE=uv_low_voltage"));
+    assert_eq!(load_config_and_policy(&env).0.uv_unlock_enable, 1);
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+
+    let (rc_rst_low, out_rst_low) = dispatch_webui(&env, &["reset_conf".into()]);
+    assert_eq!(rc_rst_low, 1);
+    assert!(out_rst_low.contains("CODE=uv_low_voltage"));
+    assert_eq!(load_config_and_policy(&env).0.uv_unlock_enable, 1);
+
+    // 7. Explicit UV_FORCE=1 overrides low-voltage guard and does NOT persist UV_FORCE in cvchg.conf
+    let (rc_off, out_off) = dispatch_webui(
+        &env,
+        &[
+            "set_conf".into(),
+            "UV_UNLOCK_ENABLE=0".into(),
+            "UV_FORCE=1".into(),
+        ],
+    );
+    assert_eq!(rc_off, 0, "forced disable failed: {}", out_off);
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(tsd.join("force_active")).unwrap().trim(),
+        "0"
+    );
+    let raw_conf = fs::read_to_string(&env.conf_path).unwrap();
+    assert!(!raw_conf.contains("UV_FORCE"));
+
+    // 8. Re-enable at safe voltage then verify uninstall releases shutdown votables with 0 residue
+    fs::write(env.ps_batt_dir.join("voltage_now"), "3850000\n").unwrap();
+    let (rc_on2, _) = dispatch_webui(
+        &env,
+        &[
+            "set_conf".into(),
+            "UV_UNLOCK_ENABLE=1".into(),
+            "UV_NO_SUPER_PS=0".into(),
+        ],
+    );
+    assert_eq!(rc_on2, 0);
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+    let uninst = crate::uv_unlock::cleanup_on_uninstall(&env);
+    assert!(uninst.contains("conflict=none vot_cleared=1"));
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(tsd.join("force_active")).unwrap().trim(),
+        "0"
+    );
+    assert!(!env.dt_ddrc_cache_file().exists());
+    assert!(!env.uv_policy_state_file().exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_uv_conflict_with_uvctl_blocks_writes_and_protects_uninstall() {
+    use std::sync::atomic::AtomicBool;
+
+    let (base, env) = make_temp_env("uv_conflict");
+    install_op13_ddrc_fixture(&env);
+
+    // Simulate active standalone `uvctl` module holding GAUGE_SHUTDOWN_VOLTAGE=2800
+    let uvctl_dir = env.modules_root.join("uvctl");
+    fs::create_dir_all(&uvctl_dir).unwrap();
+    let gsd = env.vot_dir.join(crate::uv_unlock::VOT_GAUGE_SHUTDOWN);
+    fs::write(gsd.join("force_val"), "2800\n").unwrap();
+    fs::write(gsd.join("force_active"), "1\n").unwrap();
+
+    let (rc, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st.contains("UV_SUPPORTED=0\n"));
+    assert!(st.contains("UV_CONFLICT=uvctl\n"));
+    assert!(st.contains("UV_ACTIVE=0\n"));
+
+    // Enabling in cvchg fails closed and does NOT touch cvchg.conf
+    let (rc_en, out_en) = dispatch_webui(
+        &env,
+        &["set_conf".into(), "UV_UNLOCK_ENABLE=1".into()],
+    );
+    assert_eq!(rc_en, 1);
+    assert!(out_en.contains("CODE=uv_conflict_module"));
+    assert_eq!(load_config_and_policy(&env).0.uv_unlock_enable, 0);
+
+    // Both boot sync and uninstall MUST leave uvctl's GAUGE_SHUTDOWN_VOLTAGE completely intact!
+    let stop = AtomicBool::new(false);
+    let _ = crate::uv_unlock::sync_on_boot(
+        &env,
+        crate::uv_unlock::UvConfig {
+            enable: false,
+            target_mv: 0,
+            no_super_ps: true,
+        },
+        &stop,
+    );
+    let uninst = crate::uv_unlock::cleanup_on_uninstall(&env);
+    assert!(uninst.contains("conflict=uvctl vot_cleared=0"));
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_val")).unwrap().trim(),
+        "2800"
+    );
+
+    // Disabling standalone `uvctl` clears conflict cleanly
+    fs::write(uvctl_dir.join("disable"), "").unwrap();
+    let (rc2, st2) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc2, 0);
+    assert!(st2.contains("UV_SUPPORTED=1\n"));
+    assert!(st2.contains("UV_CONFLICT=none\n"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_uv_low_vbat_plug_in_and_non_ddrc_fail_closed() {
+    use crate::device::normalize_mv;
+    use crate::uv_unlock::policy::{PolicyOrigState, UvPolicyState};
+
+    // Deep-discharged 2450mV silicon-carbon first-tick plug-in accepted
+    assert!(is_valid_cell_vbat_mv(2450));
+    assert!(is_valid_cell_vbat_mv(2350));
+    assert!(!is_valid_cell_vbat_mv(2349));
+    assert_eq!(normalize_mv(2_450_000), Some(2450));
+    assert_eq!(normalize_mv(2_000_000), None);
+
+    // Policy state round-trip
+    let pst = UvPolicyState {
+        orig: PolicyOrigState::Existed,
+        applied: true,
+        last_warn: "warn_1".to_string(),
+    };
+    assert!(!pst.is_clean());
+    assert_eq!(UvPolicyState::parse_str(&pst.serialize()), pst);
+
+    // Non-DDRC phone (graphite battery without ddrc_strategy) rejects Mode A1 fail-closed
+    let (base, env) = make_temp_env("uv_noddr");
+    let gsd = env.vot_dir.join(crate::uv_unlock::VOT_GAUGE_SHUTDOWN);
+    fs::create_dir_all(&gsd).unwrap();
+    fs::write(gsd.join("force_active"), "0\n").unwrap();
+    fs::write(gsd.join("force_val"), "0\n").unwrap();
+    let _ = fs::remove_file(env.dt_ddrc_cache_file());
+
+    let (rc, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st.contains("UV_SUPPORTED=0\n"));
+    assert!(st.contains("UV_UNSUPPORTED_REASON=no_ddrc_table\n"));
+
+    let (rc_en, out_en) = dispatch_webui(
+        &env,
+        &["set_conf".into(), "UV_UNLOCK_ENABLE=1".into()],
+    );
+    assert_eq!(rc_en, 1);
+    assert!(out_en.contains("CODE=uv_unsupported_device"));
+    assert_eq!(
+        fs::read_to_string(gsd.join("force_active")).unwrap().trim(),
+        "0"
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

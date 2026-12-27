@@ -234,6 +234,7 @@ pub struct DevicePolicy {
     pub vooc_max_w: i64,
     pub over_high_temp: Temp01C,
     pub warm_target_temp: Temp01C,
+    pub uv_policy: Option<crate::uv_unlock::UvPolicy>,
 }
 
 impl DevicePolicy {
@@ -324,6 +325,7 @@ impl DevicePolicy {
 
         let over_high = dt_cal.over_high_temp.unwrap_or(510);
         let warm_target = (over_high - 5).min(MAX_SAFE_TEMP_01C);
+        let uv_policy = crate::uv_unlock::probe_uv_policy(env);
         let pps_cp_max_ma = dt_cal.pps_cp_max_ma;
         let pps_55w_unlockable = pps_cap_max < 5000
             && pps_cp_max_ma.is_some_and(|cp| cp >= 5000)
@@ -366,6 +368,7 @@ impl DevicePolicy {
             vooc_max_w,
             over_high_temp: Temp01C(over_high),
             warm_target_temp: Temp01C(warm_target),
+            uv_policy,
         }
     }
 
@@ -446,7 +449,7 @@ pub fn normalize_mv(raw: i64) -> Option<i64> {
         return None;
     }
     let mv = if raw > 20_000 { raw / 1000 } else { raw };
-    if (2500..=15_000).contains(&mv) {
+    if (2350..=15_000).contains(&mv) {
         Some(mv)
     } else {
         None
@@ -476,7 +479,7 @@ pub(crate) fn dt_node_enabled(dir: &Path) -> bool {
 
 /// Checks `dt_node_enabled` on the property's parent node and every ancestor up to `dt_root`,
 /// so fast-path direct DT lookups also honor disabled overlay subtrees.
-fn dt_path_enabled(dt_root: &Path, prop_path: &Path) -> bool {
+pub(crate) fn dt_path_enabled(dt_root: &Path, prop_path: &Path) -> bool {
     let mut cur = prop_path.parent();
     while let Some(dir) = cur {
         if !dt_node_enabled(dir) {
@@ -1805,6 +1808,8 @@ pub fn run_recon(env: &SysEnv) -> String {
     }
     out.push('\n');
 
+    out.push_str(&crate::uv_unlock::emit_recon_section(env));
+
     out.push_str("[KERNEL_HOOKS]\n");
     out.push_str(&format!("cvchg_loaded={}\n", u8::from(cvchg_loaded(env))));
     out.push_str(&format!(
@@ -1935,6 +1940,7 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
         vooc_max_w: vooc_w,
         over_high_temp: Temp01C(over_high),
         warm_target_temp: Temp01C(warm_target),
+        uv_policy: None,
     })
 }
 

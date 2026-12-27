@@ -29,18 +29,38 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_svooc_cap = cfg.svooc_cap_max;
     let old_bypass_buck = cfg.bypass_force_buck;
     let old_cell_series = cfg.cell_series;
+    let old_uv = cfg.uv_config();
 
     let mut touched_night_win = false;
+    let mut touched_uv = false;
+    let mut uv_force = false;
+    let mut persist_args: Vec<String> = Vec::with_capacity(args.len());
     for arg in args {
         let Some((k, v)) = arg.split_once('=') else {
             return (1, err_out("invalid_arg", Some(arg)));
         };
+        if k == "UV_FORCE" {
+            match v {
+                "0" => uv_force = false,
+                "1" => uv_force = true,
+                _ => return (1, err_out("invalid_value", Some("UV_FORCE"))),
+            }
+            continue;
+        }
         if matches!(k, "NIGHT_THERMAL_START" | "NIGHT_THERMAL_END") {
             touched_night_win = true;
+        }
+        if matches!(k, "UV_UNLOCK_ENABLE" | "UV_TARGET_MV" | "UV_NO_SUPER_PS") {
+            touched_uv = true;
         }
         if let Err(e) = cfg.set_var(k, v) {
             return (1, err_out(e.code, Some(&e.detail)));
         }
+        persist_args.push(arg.clone());
+    }
+
+    if persist_args.is_empty() {
+        return (1, err_out("invalid_arg", Some("empty_args")));
     }
 
     if cfg.cell_series != old_cell_series {
@@ -55,8 +75,35 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         return (1, err_out(e.code, Some(&e.detail)));
     }
 
-    if !conf_update_keys(env, args, true) {
+    let new_uv = cfg.uv_config();
+    if touched_uv || new_uv != old_uv {
+        if let Err(e) = crate::uv_unlock::validate_transition(env, new_uv, uv_force) {
+            return (1, err_out(e.code(), Some(&e.detail())));
+        }
+    }
+
+    if !conf_update_keys(env, &persist_args, true) {
         return (1, err_out("write_failed", None));
+    }
+
+    let mut uv_policy_warn = String::new();
+    if touched_uv || new_uv != old_uv {
+        match crate::uv_unlock::reconcile_from_conf(env, new_uv, uv_force, 2, None) {
+            Ok(outcome) => {
+                if let Some(w) = outcome.policy_warn {
+                    uv_policy_warn = w;
+                }
+            }
+            Err(e) => {
+                let rollback = vec![
+                    format!("UV_UNLOCK_ENABLE={}", u8::from(old_uv.enable)),
+                    format!("UV_TARGET_MV={}", old_uv.target_mv),
+                    format!("UV_NO_SUPER_PS={}", u8::from(old_uv.no_super_ps)),
+                ];
+                let _ = conf_update_keys(env, &rollback, true);
+                return (1, err_out(e.code, Some(&e.detail)));
+            }
+        }
     }
 
     let pids = find_module_pids_fast(env);
@@ -106,13 +153,14 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         shell_temp_inject_clear(env);
     }
 
-    (
-        0,
-        format!(
-            "RESULT=ok\nCODE=ok\nREPLUG_REQUIRED={}\nDEFERRED_HIGH_TEMP={}\n",
-            replug, deferred_ht
-        ),
-    )
+    let mut out = format!(
+        "RESULT=ok\nCODE=ok\nREPLUG_REQUIRED={}\nDEFERRED_HIGH_TEMP={}\n",
+        replug, deferred_ht
+    );
+    if !uv_policy_warn.is_empty() {
+        out.push_str(&format!("UV_POLICY_WARN={}\n", uv_policy_warn));
+    }
+    (0, out)
 }
 
 pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
@@ -121,10 +169,19 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
         None => return (1, err_out("lock_busy", None)),
     };
     let (old, _) = load_config_and_policy(env);
+    let default_uv = crate::uv_unlock::UvConfig {
+        enable: false,
+        target_mv: 0,
+        no_super_ps: true,
+    };
+    if let Err(e) = crate::uv_unlock::validate_transition(env, default_uv, false) {
+        return (1, err_out(e.code(), Some(&e.detail())));
+    }
     if !conf_write_default(env, true) {
         return (1, err_out("write_failed", None));
     }
     let (cfg, policy) = load_config_and_policy(env);
+    let _ = crate::uv_unlock::reconcile_from_conf(env, cfg.uv_config(), false, 2, None);
     let pids = find_module_pids_fast(env);
     let ht_active = read_ht_active_fast(env, pids.ctl_pid);
     let ht_hold = ht_hold_status(env, &cfg, &policy, None, None, pids.ctl_pid, ht_active);

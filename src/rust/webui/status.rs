@@ -694,6 +694,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     ));
     out.push_str(&format!("CAPS_SHELL_INJECT={}\n", sh_inj_ok));
     out.push_str(&format!("CAPS_PLC_BUCK={}\n", plc_buck_ok));
+    out.push_str(&crate::uv_unlock::emit_status_kv(env, cfg.uv_config()));
     out
 }
 

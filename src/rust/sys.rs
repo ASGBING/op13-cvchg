@@ -58,6 +58,11 @@ pub const VOT_NODES: &[&str] = &[
 /// Legacy/stock SVOOC & wired votables: cleared defensively only on release/handover.
 pub const STOCK_HANDOVER_NODES: &[&str] = &["VOOC_CURR", "WIRED_FCC", "WIRED_ICL"];
 
+/// Discharge shutdown-voltage votables owned exclusively by `uv_unlock` (Mode A1).
+/// Physically isolated from charging node groups: NEVER cleared by `clear_control_forces`
+/// or `clear_all_forces`, high-temp charging handover, or `stop_and_clear`.
+pub const SHUTDOWN_VOT_NODES: &[&str] = &["GAUGE_SHUTDOWN_VOLTAGE", "TARGET_SHUTDOWN_VOLTAGE"];
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const TZ_UNSET: i64 = i64::MIN;
 const TZ_REPROBE_INTERVAL_MS: u64 = 600_000;
@@ -141,6 +146,8 @@ pub struct SysEnv {
     pub ps_batt_dir: PathBuf,
     pub dt_root: PathBuf,
     pub osrelease_file: PathBuf,
+    pub policy_xml: PathBuf,
+    pub modules_root: PathBuf,
     pub dry_run: bool,
     pub env_overrides: SysEnvOverrides,
 }
@@ -223,6 +230,11 @@ impl SysEnv {
         let ps_batt_dir = env_path("PS_BATT_DIR", "/sys/class/power_supply/battery");
         let (dt_root, dt_root_ov) = env_path_candidates_tracked("DT_ROOT", DT_ROOT_CANDIDATES);
         let osrelease_file = env_path("OSRELEASE_FILE", "/proc/sys/kernel/osrelease");
+        let policy_xml = env_path(
+            "UV_POLICY_XML",
+            "/data/system/oplus_devicepolicy_data_customize.xml",
+        );
+        let modules_root = env_path("MODULES_ROOT", "/data/adb/modules");
         let dry_run = std::env::var("DRY_RUN").ok().as_deref() == Some("1");
 
         let env_overrides = SysEnvOverrides {
@@ -257,6 +269,8 @@ impl SysEnv {
             ps_batt_dir,
             dt_root,
             osrelease_file,
+            policy_xml,
+            modules_root,
             dry_run,
             env_overrides,
         }
@@ -423,6 +437,29 @@ impl SysEnv {
 
     pub fn dt_chg_fv_cache_file(&self) -> PathBuf {
         self.mod_dir.join("logs/.dt_chg_fv")
+    }
+
+    pub fn dt_ddrc_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.dt_ddrc")
+    }
+
+    pub fn uv_policy_state_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.uv_policy_state")
+    }
+
+    pub fn uv_policy_backup_file(&self) -> PathBuf {
+        self.mod_dir.join("devicepolicy.orig.xml")
+    }
+
+    pub fn uv_lock_dir(&self) -> PathBuf {
+        self.mod_dir.join("logs/.uv.lock")
+    }
+
+    pub fn common_dir(&self) -> PathBuf {
+        self.adp_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/sys/devices/virtual/oplus_chg/common"))
     }
 
     pub fn ko_guard_file(&self) -> PathBuf {
@@ -872,6 +909,13 @@ pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    if sync {
+        if let Some(parent) = dst.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
     Ok(())
 }
 
@@ -978,7 +1022,7 @@ pub fn classify_module_argv(mod_dir: &str, argv: &[String]) -> Option<&'static s
 }
 
 pub fn is_valid_cell_vbat_mv(vbat_mv: i64) -> bool {
-    (2500..=5200).contains(&vbat_mv)
+    (2350..=5200).contains(&vbat_mv)
 }
 
 #[cfg(target_os = "linux")]

@@ -84,6 +84,12 @@ pub struct Config {
     pub votable_div: i64,
     /// Optional battery series override: 0 = auto (profile/sysfs), 1 = 1S, 2 = 2S.
     pub cell_series: u8,
+    /// Opt-in Mode A1 pure-userspace shutdown voltage unlock (0 = stock default, 1 = enable).
+    pub uv_unlock_enable: u8,
+    /// Mode A1 target shutdown voltage in mV (0 = auto DT `deep_spec,uv_thr`, else `[min_mv, max_mv]`).
+    pub uv_target_mv: i64,
+    /// Suppress ColorOS 1% super power saving mode while Mode A1 is enabled (0 = off, 1 = on).
+    pub uv_no_super_ps: u8,
 }
 
 #[cfg(test)]
@@ -183,6 +189,17 @@ impl Config {
             gauge_rate: 1000,
             votable_div: default_div,
             cell_series: 0,
+            uv_unlock_enable: 0,
+            uv_target_mv: 0,
+            uv_no_super_ps: 1,
+        }
+    }
+
+    pub const fn uv_config(&self) -> crate::uv_unlock::UvConfig {
+        crate::uv_unlock::UvConfig {
+            enable: self.uv_unlock_enable == 1,
+            target_mv: self.uv_target_mv,
+            no_super_ps: self.uv_no_super_ps == 1,
         }
     }
 
@@ -287,6 +304,9 @@ impl Config {
                 }
                 self.cell_series = n as u8;
             }
+            "UV_UNLOCK_ENABLE" => self.uv_unlock_enable = parse_bool(val)?,
+            "UV_TARGET_MV" => self.uv_target_mv = parse_num(val)?,
+            "UV_NO_SUPER_PS" => self.uv_no_super_ps = parse_bool(val)?,
             _ => {
                 return Err(ConfError {
                     code: "unknown_key",
@@ -502,6 +522,26 @@ impl Config {
         if self.cell_series > 2 {
             self.cell_series = 0;
         }
+        if self.uv_unlock_enable > 1 {
+            self.uv_unlock_enable = 0;
+        }
+        if self.uv_no_super_ps > 1 {
+            self.uv_no_super_ps = 1;
+        }
+        if self.uv_target_mv != 0 {
+            if let Some(uv) = policy.uv_policy {
+                if !(2000..=4500).contains(&self.uv_target_mv) {
+                    self.uv_target_mv = 0;
+                } else {
+                    self.uv_target_mv = self.uv_target_mv.clamp(uv.min_mv.0, uv.max_mv.0);
+                }
+            } else if !(crate::uv_unlock::policy::UV_MIN_FLOOR_MV
+                ..=crate::uv_unlock::policy::UV_MAX_CEIL_MV)
+                .contains(&self.uv_target_mv)
+            {
+                self.uv_target_mv = 0;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -696,6 +736,40 @@ impl Config {
         if self.cell_series > 2 {
             return err("invalid_value", "CELL_SERIES");
         }
+        if self.uv_unlock_enable > 1 {
+            return err("invalid_value", "UV_UNLOCK_ENABLE");
+        }
+        if self.uv_no_super_ps > 1 {
+            return err("invalid_value", "UV_NO_SUPER_PS");
+        }
+        if self.uv_unlock_enable == 1 {
+            match policy.uv_policy {
+                Some(uv) => {
+                    if self.uv_target_mv != 0
+                        && !(uv.min_mv.0..=uv.max_mv.0).contains(&self.uv_target_mv)
+                    {
+                        return err("uv_target_out_of_range", "UV_TARGET_MV");
+                    }
+                }
+                None => return err("uv_unsupported_device", "UV_UNLOCK_ENABLE"),
+            }
+        } else if self.uv_target_mv != 0 {
+            match policy.uv_policy {
+                Some(uv) => {
+                    if !(uv.min_mv.0..=uv.max_mv.0).contains(&self.uv_target_mv) {
+                        return err("uv_target_out_of_range", "UV_TARGET_MV");
+                    }
+                }
+                None => {
+                    if !(crate::uv_unlock::policy::UV_MIN_FLOOR_MV
+                        ..=crate::uv_unlock::policy::UV_MAX_CEIL_MV)
+                        .contains(&self.uv_target_mv)
+                    {
+                        return err("invalid_value", "UV_TARGET_MV");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -714,7 +788,7 @@ impl Config {
 
     pub fn emit_cfg_kv(&self) -> String {
         let mut s = String::with_capacity(1280);
-        let pairs: [(&str, i64); 53] = [
+        let pairs: [(&str, i64); 56] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
             ("CFG_NIGHT_THERMAL_ENABLE", self.night_thermal_enable as i64),
@@ -768,6 +842,9 @@ impl Config {
             ("CFG_GAUGE_RATE", self.gauge_rate),
             ("CFG_VOTABLE_DIV", self.votable_div),
             ("CFG_CELL_SERIES", self.cell_series as i64),
+            ("CFG_UV_UNLOCK_ENABLE", self.uv_unlock_enable as i64),
+            ("CFG_UV_TARGET_MV", self.uv_target_mv),
+            ("CFG_UV_NO_SUPER_PS", self.uv_no_super_ps as i64),
         ];
         for (k, v) in pairs {
             s.push_str(k);
@@ -1051,6 +1128,13 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
     let series_str = policy.cell_series.as_str();
     let over_high = policy.over_high_temp.0;
     let max_t = policy.default_engage_max_temp_01c().0;
+    let uv_range_note = match policy.uv_policy {
+        Some(uv) => format!(
+            "本机 DTBO 安全范围 {}..{}mV，标称下限 {}mV",
+            uv.min_mv.0, uv.max_mv.0, uv.uv_thr.0
+        ),
+        None => "当前设备未检测到硅碳 ddrc_strategy 表（保持关闭）".to_string(),
+    };
 
     format!(
         "# cvchg 配置（{} / {} / profile={} / 标定 FV={}mV — Rust 统一多机型恒压充电控制器）\n\
@@ -1149,7 +1233,14 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # GAUGE_RATE={gauge_rate}\n\
          # VOTABLE_DIV={votable_div}\n\
          # 0=自动探测(推荐), 1=单电芯(1S), 2=双电芯(2S)\n\
-         CELL_SERIES={cell_series}\n",
+         CELL_SERIES={cell_series}\n\
+         \n\
+         # ---- 关机截止电压解容 Mode A1（可选，默认关闭；纯用户态免 .ko、零写芯片、卸载无残留）----\n\
+         # 仅对具备硅碳 ddrc_strategy 表的欧加机型开放；与独立 uvctl/uv2800 互斥。\n\
+         # {uv_range_note}\n\
+         # UV_UNLOCK_ENABLE={uv_unlock_enable}\n\
+         # UV_TARGET_MV={uv_target_mv}      # 0=自动取本机标称下限，或填写安全范围内的目标单芯 mV\n\
+         # UV_NO_SUPER_PS={uv_no_super_ps}    # 1=启用解容时禁止 1% 自动进入超级省电\n",
         policy.model,
         series_str,
         policy.profile_label,
@@ -1213,6 +1304,10 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         gauge_rate = cfg.gauge_rate,
         votable_div = cfg.votable_div,
         cell_series = cfg.cell_series,
+        uv_range_note = uv_range_note,
+        uv_unlock_enable = cfg.uv_unlock_enable,
+        uv_target_mv = cfg.uv_target_mv,
+        uv_no_super_ps = cfg.uv_no_super_ps,
     )
 }
 
