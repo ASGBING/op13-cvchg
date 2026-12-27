@@ -486,6 +486,11 @@ struct SimReport {
     saw_svooc_safety_release: bool,
     saw_cap_invalid_release: bool,
     natural_uvlo_trips: usize,
+    csv_total_rows: usize,
+    adsp_release_events: usize,
+    terminate_csv_events: usize,
+    stock_tail_events: usize,
+    last_csv_soc: i64,
     final_phase: &'static str,
     exit_code: Option<i32>,
 }
@@ -1235,25 +1240,32 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             let mut triggered_tr = false;
             for ev in events {
                 match ev {
-                    TickEvent::Csv(row) => match row.note.as_str() {
-                        "FAILSAFE" => rep.failsafe_events += 1,
-                        "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
-                        "HARD_RED" => rep.hard_red_events += 1,
-                        "EMERG" => rep.emerg_events += 1,
-                        "CP_HEADROOM" => rep.cp_headroom_events += 1,
-                        "HW_TRIP" => rep.hw_trip_events += 1,
-                        "BUS_DROP" => rep.bus_drop_events += 1,
-                        "REENGAGE" => rep.reengage_count += 1,
-                        "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
-                        "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => rep.low_temp_holds += 1,
-                        "LOW_TEMP_RESUME" => rep.low_temp_resumes += 1,
-                        "PLC_BYPASS" => rep.plc_holds += 1,
-                        "PLC_RESUME" => rep.plc_resumes += 1,
-                        "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
-                        "HIGH_R_MODE" => rep.high_r_latched = true,
-                        "TFG_PROTECT" => rep.tfg_protect_events += 1,
-                        _ => {}
-                    },
+                    TickEvent::Csv(row) => {
+                        rep.csv_total_rows += 1;
+                        rep.last_csv_soc = row.soc;
+                        match row.note.as_str() {
+                            "FAILSAFE" => rep.failsafe_events += 1,
+                            "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
+                            "HARD_RED" => rep.hard_red_events += 1,
+                            "EMERG" => rep.emerg_events += 1,
+                            "CP_HEADROOM" => rep.cp_headroom_events += 1,
+                            "HW_TRIP" => rep.hw_trip_events += 1,
+                            "BUS_DROP" => rep.bus_drop_events += 1,
+                            "REENGAGE" => rep.reengage_count += 1,
+                            "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
+                            "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => rep.low_temp_holds += 1,
+                            "LOW_TEMP_RESUME" => rep.low_temp_resumes += 1,
+                            "PLC_BYPASS" => rep.plc_holds += 1,
+                            "PLC_RESUME" => rep.plc_resumes += 1,
+                            "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
+                            "HIGH_R_MODE" => rep.high_r_latched = true,
+                            "TFG_PROTECT" => rep.tfg_protect_events += 1,
+                            "ADSP_RELEASE" => rep.adsp_release_events += 1,
+                            "TERMINATE" | "TERMINATE_TAIL" => rep.terminate_csv_events += 1,
+                            "stock_tail" => rep.stock_tail_events += 1,
+                            _ => {}
+                        }
+                    }
                     TickEvent::Log(msg) => {
                         if msg.starts_with("NIGHT_THERMAL ") {
                             rep.night_thermal_switches += 1;
@@ -2824,4 +2836,124 @@ fn sim_34_pps_55w_unlock_respects_night_thermal_ceiling() {
         "exiting night window back to 45.0C must recover unlocked PPS current upward, got post_peak={}",
         rep.post_night_peak_target_ma
     );
+}
+
+#[test]
+fn sim_35_issue16_csv_tail_continuity_all_protocols_and_pure_pd_clean() {
+    // 1. Qualcomm ADSP SVOOC (PJZ110): engages AdspVoocAssist at 86%, drops to 5V at t=30s,
+    //    and charges on 5V stock tail all the way to 100%: CSV must emit ADSP_RELEASE + low-freq
+    //    `stock_tail` reaching SOC=100% without per-tick spam.
+    let mut sc_adsp = SimScenario::base_op13(14, 100_000);
+    sc_adsp.model = "PJZ110";
+    sc_adsp.start_soc = 86.0;
+    sc_adsp.cell_capacity_mah = 400.0; // scaled capacity so 5V stock tail reaches 100% within 260s
+    sc_adsp.duration_s = 260.0;
+    sc_adsp.disturbances.push(SimDisturbance {
+        start_s: 30.0,
+        end_s: 260.0,
+        kind: DisturbanceKind::ForceVbus5v,
+    });
+    let rep_adsp = run_closed_loop_sim(&sc_adsp);
+    assert!(
+        rep_adsp.adsp_release_events >= 1,
+        "ADSP 5V drop must emit ADSP_RELEASE CSV marker: {:?}",
+        rep_adsp
+    );
+    assert!(
+        rep_adsp.stock_tail_events >= 15 && rep_adsp.stock_tail_events < rep_adsp.ticks / 2,
+        "ADSP 5V tail must write throttled low-freq stock_tail rows: {:?}",
+        rep_adsp
+    );
+    assert_eq!(
+        rep_adsp.end_soc, 100,
+        "ADSP 5V tail simulation should reach 100% SOC: {:?}",
+        rep_adsp
+    );
+    assert_eq!(
+        rep_adsp.last_csv_soc, 100,
+        "CSV curve must reach 100% SOC instead of truncating at 86%: {:?}",
+        rep_adsp
+    );
+
+    // 2. UFCS (15) full-charge TERMINATE -> DoneFull hold: must emit TERMINATE CSV marker
+    //    and keep recording low-freq `stock_tail` while plugged in after 100%.
+    let mut sc_ufcs_term = SimScenario::base_op13(15, 100_000);
+    sc_ufcs_term.start_soc = 98.5;
+    sc_ufcs_term.cell_capacity_mah = 600.0;
+    sc_ufcs_term.duration_s = 220.0;
+    let rep_ufcs_term = run_closed_loop_sim(&sc_ufcs_term);
+    assert!(rep_ufcs_term.terminated, "UFCS must terminate cleanly: {:?}", rep_ufcs_term);
+    assert!(
+        rep_ufcs_term.terminate_csv_events >= 1,
+        "TERMINATE must emit explicit CSV marker: {:?}",
+        rep_ufcs_term
+    );
+    assert!(
+        rep_ufcs_term.stock_tail_events >= 4,
+        "DoneFull hold after TERMINATE must keep low-freq stock_tail rows: {:?}",
+        rep_ufcs_term
+    );
+    assert_eq!(rep_ufcs_term.last_csv_soc, 100);
+
+    // 3. PPS (8) BUS_DROP -> DropLatched / 5V stock tail: must continue low-freq `stock_tail`.
+    let (pol_op13, mut cfg_pps_drop, _) = policy_and_config_for_model("PJZ110");
+    let _ = pol_op13;
+    cfg_pps_drop.max_reengage = 1;
+    let mut sc_pps_drop = SimScenario::base_op13(8, 55_000);
+    sc_pps_drop.start_soc = 60.0;
+    sc_pps_drop.duration_s = 120.0;
+    sc_pps_drop.cfg_override = Some(cfg_pps_drop);
+    sc_pps_drop.disturbances.push(SimDisturbance {
+        start_s: 20.0,
+        end_s: 120.0,
+        kind: DisturbanceKind::ForceVbus5v,
+    });
+    let rep_pps_drop = run_closed_loop_sim(&sc_pps_drop);
+    assert!(rep_pps_drop.bus_drop_events >= 1, "expected BUS_DROP: {:?}", rep_pps_drop);
+    assert!(
+        rep_pps_drop.stock_tail_events >= 6,
+        "PPS BUS_DROP/DropLatched must keep writing low-freq stock_tail: {:?}",
+        rep_pps_drop
+    );
+    assert_eq!(rep_pps_drop.last_csv_soc, rep_pps_drop.end_soc);
+
+    // 4. AP-SVOOC (14 on PKB110) FailsafeBreaker handover: must keep writing low-freq `stock_tail`.
+    let mut sc_svooc_fs = SimScenario::base_op13(14, 80_000);
+    sc_svooc_fs.model = "PKB110";
+    sc_svooc_fs.cell_capacity_mah = 6000.0;
+    sc_svooc_fs.base_r_mohm = 25.0;
+    sc_svooc_fs.start_soc = 75.0;
+    sc_svooc_fs.duration_s = 180.0;
+    sc_svooc_fs.svooc_stat = crate::control::parse_svooc_stat("1 1 1 10 30 0 1 0 1 1 435 495 500 0 1 1 80 1");
+    sc_svooc_fs.disturbances.push(SimDisturbance {
+        start_s: 15.0,
+        end_s: 180.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 500.0 },
+    });
+    let rep_svooc_fs = run_closed_loop_sim(&sc_svooc_fs);
+    assert!(
+        rep_svooc_fs.failsafe_breaker,
+        "AP-SVOOC repeated OVP must trip FailsafeBreaker: {:?}",
+        rep_svooc_fs
+    );
+    assert!(
+        rep_svooc_fs.stock_tail_events >= 6,
+        "AP-SVOOC FailsafeBreaker hold must keep writing low-freq stock_tail: {:?}",
+        rep_svooc_fs
+    );
+
+    // 5. Pure PD (6) & pure DCP (4) sessions: NEVER engaged -> MUST emit 0 CSV rows (no junk CSV).
+    for &(proto, mw) in &[(6i64, 18_000i64), (4i64, 10_000i64)] {
+        let mut sc_pure = SimScenario::base_op13(proto, mw);
+        sc_pure.start_soc = 50.0;
+        sc_pure.cell_capacity_mah = 400.0; // SOC advances several % during 120s
+        sc_pure.duration_s = 120.0;
+        let rep_pure = run_closed_loop_sim(&sc_pure);
+        assert_eq!(
+            rep_pure.csv_total_rows, 0,
+            "pure proto={} session must not pollute CSV (got {:?})",
+            proto, rep_pure
+        );
+        assert_eq!(rep_pure.stock_tail_events, 0);
+    }
 }

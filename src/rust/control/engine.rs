@@ -44,6 +44,9 @@ pub const FAILSAFE_HIGH_SOC_HANDOVER_MS: u64 = 30_000;
 pub const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
 /// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
 pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
+/// Low-frequency CSV tail sampling cadence (ms) after leaving `Active` / `AdspVoocAssist`
+/// while an already-engaged charging session remains online (`Idle` or `Hold(*)`).
+pub const STOCK_CSV_INTERVAL_MS: u64 = 10_000;
 
 pub fn compute_failsafe_derate_cap(
     trip_ibus: i64,
@@ -457,11 +460,50 @@ pub const SHELL_GATE_OFF_01C: i64 = 350;
 pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
 pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
 
+/// Pure session-scoped tracker that keeps CSV curves continuous at low frequency after
+/// leaving `Active` / `AdspVoocAssist`, avoiding duplicate rows while never polluting
+/// unengaged 5V/PD/DCP sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StockCsvTracker {
+    pub armed: bool,
+    pub has_emitted: bool,
+    pub last_csv_ms: u64,
+    pub last_soc: Option<i64>,
+    pub last_phase: Option<&'static str>,
+}
+
+impl StockCsvTracker {
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    pub fn observe_emitted(&mut self, now_ms: u64, ui_soc: i64, phase: &'static str) {
+        self.has_emitted = true;
+        self.last_csv_ms = now_ms;
+        self.last_soc = Some(ui_soc);
+        self.last_phase = Some(phase);
+    }
+
+    pub fn should_emit(&self, now_ms: u64, ui_soc: i64, phase: &'static str) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if !self.has_emitted {
+            return true;
+        }
+        let elapsed_due = now_ms.saturating_sub(self.last_csv_ms) >= STOCK_CSV_INTERVAL_MS;
+        let soc_changed = self.last_soc != Some(ui_soc);
+        let phase_changed = self.last_phase != Some(phase);
+        elapsed_due || soc_changed || phase_changed
+    }
+}
+
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionMemory {
     pub thermal: ThermalState,
     pub tfg_guard: TfgGuardState,
+    pub csv_tail: StockCsvTracker,
     pub shell_gate_active: bool,
     pub night_active: bool,
     pub dropped_to_5v: bool,
@@ -1060,13 +1102,44 @@ impl ControlEngine {
         }));
     }
 
+    fn maybe_emit_stock_tail_csv(&mut self, obs: &TickObs, ev: &mut Vec<TickEvent>) {
+        if self.fetch_fail > 0 || obs.batt.is_none() {
+            return;
+        }
+        let phase = self.phase_name();
+        let ui_soc = self.batt.ui_soc;
+        if ev.iter().any(|e| matches!(e, TickEvent::Csv(_))) {
+            self.session
+                .csv_tail
+                .observe_emitted(obs.now_ms, ui_soc, phase);
+            return;
+        }
+        if matches!(
+            self.phase,
+            ChargePhase::Active(_) | ChargePhase::AdspVoocAssist(_)
+        ) {
+            return;
+        }
+        let online = self.batt.wired_online == 1 || obs.usb_online == Some(true);
+        if !online {
+            return;
+        }
+        if self.session.csv_tail.should_emit(obs.now_ms, ui_soc, phase) {
+            self.csv(ev, "stock_tail");
+            self.session
+                .csv_tail
+                .observe_emitted(obs.now_ms, ui_soc, phase);
+        }
+    }
+
     fn finish_tick(
         &mut self,
         obs: &TickObs,
-        events: Vec<TickEvent>,
+        mut events: Vec<TickEvent>,
         sleep_ms: u64,
         force_write: bool,
     ) -> TickOutput {
+        self.maybe_emit_stock_tail_csv(obs, &mut events);
         self.update_shell_gate(obs);
         let hw = self.desired_hw(
             obs.warm_stat.as_ref(),
@@ -1793,6 +1866,9 @@ impl ControlEngine {
             );
             self.enter_phase(ChargePhase::Idle, false);
         }
+        self.session
+            .csv_tail
+            .observe_emitted(post_now_ms, self.batt.ui_soc, self.phase_name());
         ev
     }
 
@@ -2205,6 +2281,7 @@ impl ControlEngine {
         // 1. High-temp hold (>= engage_max -> resume <= engage_resume)
         if temp >= tb.engage_max.0 {
             let in_ht = self.is_high_temp_hold();
+            let was_controlling = self.is_engaged() || self.is_adsp_assist();
             if let Some(a) = self.active() {
                 Self::log(ev, format!("HIGH_TEMP_RELEASE temp={} >= {} (proto={}) -> stock", temp, tb.engage_max.0, a.proto.chgtype()));
                 self.csv(ev, "HIGH_TEMP_RELEASE");
@@ -2213,7 +2290,7 @@ impl ControlEngine {
                 self.csv(ev, "HIGH_TEMP_RELEASE");
             }
             if !in_ht || !obs.ht_hold_exists {
-                if !self.is_engaged() {
+                if !was_controlling {
                     let tag = if in_ht { " (re-hold)" } else { "" };
                     Self::log(ev, format!("HIGH_TEMP_HOLD temp={} >= {} -> wait <= {}{}", temp, tb.engage_max.0, tb.engage_resume.0, tag));
                     self.csv(ev, "HIGH_TEMP_HOLD");
@@ -2239,12 +2316,16 @@ impl ControlEngine {
         // 2. Low-temp hold (< 15.0C -> resume >= 17.0C)
         if temp < LOW_TEMP_HOLD_01C {
             let in_lt = matches!(self.phase, ChargePhase::Hold(HoldState::LowTemp));
+            let was_controlling = self.is_engaged() || self.is_adsp_assist();
             if let Some(a) = self.active() {
                 Self::log(ev, format!("LOW_TEMP_RELEASE temp={} < {} (proto={}) -> stock", temp, LOW_TEMP_HOLD_01C, a.proto.chgtype()));
                 self.csv(ev, "LOW_TEMP_RELEASE");
+            } else if self.is_adsp_assist() {
+                Self::log(ev, format!("LOW_TEMP_RELEASE temp={} < {} (adsp_vooc_assist) -> stock", temp, LOW_TEMP_HOLD_01C));
+                self.csv(ev, "LOW_TEMP_RELEASE");
             }
             if !in_lt {
-                if !self.is_engaged() {
+                if !was_controlling {
                     Self::log(ev, format!("LOW_TEMP_HOLD temp={} < {} -> wait >= {}", temp, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C));
                     self.csv(ev, "LOW_TEMP_HOLD");
                 }
@@ -2436,8 +2517,12 @@ impl ControlEngine {
                 return Some(self.step_adsp_vooc_assist(obs, std::mem::take(ev)));
             }
             if self.is_engaged() || self.is_adsp_assist() {
+                let was_adsp = self.is_adsp_assist();
                 Self::log(ev, format!("unsupported protocol type={} -> release", self.batt.charge_type));
                 self.enter_phase(ChargePhase::Idle, false);
+                if was_adsp {
+                    self.csv(ev, "ADSP_RELEASE");
+                }
             }
             return Some(self.finish_tick(obs, std::mem::take(ev), 5000, false));
         };
@@ -2488,6 +2573,7 @@ impl ControlEngine {
             &self.eff, self.batt.vbat_mv, self.batt.ibat_ma, self.batt.ui_soc, self.batt.discharging,
         );
         self.phase = ChargePhase::Active(Box::new(active));
+        self.session.csv_tail.arm();
 
         self.update_cv_stage(ev, true);
         let cv_stage = self.active().map_or(CvStage::Ramp, |a| a.cv_stage);
@@ -2659,11 +2745,13 @@ impl ControlEngine {
             FullTermOutcome::Primary => {
                 Self::log(&mut ev, format!("TERMINATE soc={} ibat={} ibat_ibus={} term_curr={} -> release to stock", self.batt.ui_soc, self.batt.ibat_ma, ibat_ibus.0, self.cfg.term_curr));
                 self.enter_phase(ChargePhase::Hold(HoldState::DoneFull), false);
+                self.csv(&mut ev, "TERMINATE");
                 return self.finish_tick(obs, ev, 0, false);
             }
             FullTermOutcome::TailFallback { duration_ms } => {
                 Self::log(&mut ev, format!("TERMINATE_TAIL soc={} vbat={} ibat_ibus={} dur={}ms -> gentle handover to stock buck", self.batt.ui_soc, self.batt.vbat_mv, ibat_ibus.0, duration_ms));
                 self.enter_phase(ChargePhase::Hold(HoldState::DoneFull), false);
+                self.csv(&mut ev, "TERMINATE_TAIL");
                 return self.finish_tick(obs, ev, 0, false);
             }
             FullTermOutcome::None => {}
@@ -3274,6 +3362,7 @@ impl ControlEngine {
                     ),
                 );
                 self.enter_phase(ChargePhase::Idle, false);
+                self.csv(&mut ev, "ADSP_RELEASE");
             }
             return self.finish_tick(obs, ev, 2000, false);
         }
@@ -3289,6 +3378,7 @@ impl ControlEngine {
                     ),
                 );
                 self.enter_phase(ChargePhase::Idle, false);
+                self.csv(&mut ev, "ADSP_RELEASE");
             }
             return self.finish_tick(obs, ev, 2000, false);
         }
@@ -3303,6 +3393,7 @@ impl ControlEngine {
                 })),
                 false,
             );
+            self.session.csv_tail.arm();
         }
 
         let cap = self.effective_cap_ma();

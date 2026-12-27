@@ -1220,8 +1220,12 @@ pub fn cmd_logs(env: &SysEnv, n_arg: Option<&str>) -> String {
     )
 }
 
-fn is_plain_pid_note(note: &str) -> bool {
-    if note.is_empty() {
+fn is_plain_sample_note(note: &str) -> bool {
+    if note.is_empty()
+        || note == "stock"
+        || note == "stock_tail"
+        || note.starts_with("adsp_assist")
+    {
         return true;
     }
     if let Some(rest) = note.strip_prefix("err=") {
@@ -1245,6 +1249,10 @@ fn is_plain_pid_note(note: &str) -> bool {
         return true;
     }
     false
+}
+
+fn is_fast_chgtype_str(s: &str) -> bool {
+    matches!(s, "8" | "13" | "14" | "15")
 }
 
 fn parse_csv_init_series(note: &str) -> Option<u8> {
@@ -1455,7 +1463,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         prev_i = i;
         prev_pw = pw;
 
-        if !is_plain_pid_note(note) {
+        if !is_plain_sample_note(note) {
             if note != prev_evt_note {
                 if evt_idx.len() < 40 {
                     evt_idx.push(idx);
@@ -1483,7 +1491,10 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         if cv_soc < 0 && note == "CV_ONLY" {
             cv_soc = (soc + 0.5) as i64;
         }
-        if !chgtype_s.is_empty() && chgtype_s != "0" {
+        if !chgtype_s.is_empty()
+            && chgtype_s != "0"
+            && (is_fast_chgtype_str(chgtype_s) || !is_fast_chgtype_str(&proto))
+        {
             proto = chgtype_s.to_string();
         }
     }

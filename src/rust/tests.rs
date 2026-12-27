@@ -15,14 +15,15 @@ use crate::control::{
     timer_reset_poll_should_break, CandidateKind, ChargePhase, Controller, CvStage, EffThresholds,
     FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
     KernelSafetyShadowTracker, LadderMode, PidState, PpsEnvContext, PpsEnvInput, RegInput,
-    StageACandidate, StageBVotes, SustainedPeakTracker, ThermalInput, ThermalState, TickObs,
-    TrThrottleObs, TrThrottleTracker, TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C,
-    FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA,
-    HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS,
-    PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+    StageACandidate, StageBVotes, StockCsvTracker, SustainedPeakTracker, ThermalInput,
+    ThermalState, TickObs, TrThrottleObs, TrThrottleTracker, TwoStageArbiter, VoteSource,
+    COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
+    HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
+    PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
     PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C,
-    SHELL_GATE_SVOOC_ON_01C, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
-    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS, SUSTAINED_PEAK_WINDOW_MS,
+    TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
     check_platform_support, detect_ufcs_pr, dt_node_enabled, find_elf64_defined_symbols,
@@ -10672,4 +10673,443 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
     );
 
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_stock_csv_tracker_throttle_and_triggers() {
+    let mut tr = StockCsvTracker::default();
+    assert!(!tr.should_emit(0, 50, "idle"));
+    assert!(!tr.should_emit(100_000, 51, "done_full"));
+
+    tr.arm();
+    assert!(tr.should_emit(10_000, 86, "idle"));
+    tr.observe_emitted(10_000, 86, "idle");
+
+    // Strictly throttled below STOCK_CSV_INTERVAL_MS when soc & phase are unchanged
+    assert!(!tr.should_emit(10_000, 86, "idle"));
+    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS - 1, 86, "idle"));
+    // Fires exactly at STOCK_CSV_INTERVAL_MS
+    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS, 86, "idle"));
+    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS, 86, "idle");
+    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 86, "idle"));
+
+    // Fires immediately on ui_soc change even within throttle interval
+    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 87, "idle"));
+    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS + 2000, 87, "idle");
+    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "idle"));
+
+    // Fires immediately on phase change even within throttle interval
+    assert!(tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "done_full"));
+    tr.observe_emitted(10_000 + STOCK_CSV_INTERVAL_MS + 4000, 87, "done_full");
+    assert!(!tr.should_emit(10_000 + STOCK_CSV_INTERVAL_MS + 4200, 87, "done_full"));
+}
+
+#[test]
+fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
+    use crate::control::{ControlEngine, CsvRowData, TickEvent};
+
+    let (base, env) = make_temp_env("issue16_adsp_csv_tail");
+    // Qualcomm ADSP platform (e.g. RMX3888 / OP13): VOOC_CURR present, AP VOOCPHY absent
+    fs::create_dir_all(env.vot_dir.join("VOOC_CURR")).unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_active"), "0\n").unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_val"), "0\n").unwrap();
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), [0u8, 0, 0, 1]).unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_warm_hook"), "0\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_stat"), "0 0 1 0 0 0 0 0 1 0 435 495 500\n").unwrap();
+
+    let policy = test_fixture_policy("PJZ110", "6.6-android15-8-4k").unwrap();
+    let cfg = Config::default_for(&policy);
+    let caps = PlatformCaps::probe(&env);
+    assert!(caps.supports_adsp_vooc_assist());
+
+    let csv_of = |events: &[TickEvent]| -> Vec<CsvRowData> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                TickEvent::Csv(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mk_obs = |now_ms: u64, ct: i64, vbus: i64, soc: i64, temp: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: if ct == 14 { 100_000 } else { 18_000 },
+        cpa_power: if ct == 14 { 100_000 } else { 18_000 },
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: ct,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: soc,
+            vbat_mv: 4350,
+            ibat_ma: ibat,
+            batt_temp: temp,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // 1. Pure DCP(4) and PD(6) sessions must NEVER emit CSV rows even over 60s and SOC increments.
+    let (mut eng_pure, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    for step in 0..12u64 {
+        let ct = if step < 6 { 4 } else { 6 };
+        let vbus = if ct == 4 { 5000 } else { 9000 };
+        let out = eng_pure.step_tick(&mk_obs(1000 + step * 5000, ct, vbus, 50 + step as i64, 320, 1800));
+        assert!(
+            csv_of(&out.events).is_empty(),
+            "pure proto={} step={} must emit 0 CSV rows",
+            ct,
+            step
+        );
+    }
+
+    // 2. ADSP-SVOOC engages at 86%, drops to 5V -> emits ADSP_RELEASE, then throttled stock_tail to 100%.
+    let (mut eng, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let out_on = eng.step_tick(&mk_obs(1000, 14, 10_000, 86, 380, 5000));
+    assert!(eng.is_adsp_assist());
+    let rows_on = csv_of(&out_on.events);
+    assert_eq!(rows_on.len(), 1);
+    assert!(rows_on[0].note.starts_with("adsp_assist"));
+
+    // Drops to 5V at t=2000ms -> exactly 1 ADSP_RELEASE row with target_ma=0 (no duplicate stock_tail)
+    let out_rel = eng.step_tick(&mk_obs(2000, 14, 5000, 86, 375, 1400));
+    assert!(!eng.is_adsp_assist());
+    let rows_rel = csv_of(&out_rel.events);
+    assert_eq!(rows_rel.len(), 1, "release tick must emit exactly 1 row: {:?}", rows_rel);
+    assert_eq!(rows_rel[0].note, "ADSP_RELEASE");
+    assert_eq!(rows_rel[0].target_ma, 0);
+
+    // Next 4 ticks (4s..10s, dt=2s..8s < 10s, same SOC=86) -> 0 rows
+    for t in [4000u64, 6000, 8000, 10_000] {
+        let out = eng.step_tick(&mk_obs(t, 14, 5000, 86, 370, 1300));
+        assert!(csv_of(&out.events).is_empty(), "expected throttle at t={}", t);
+    }
+
+    // At t=12_000ms (10s since ADSP_RELEASE) -> 1 `stock_tail` row with target_ma=0
+    let out_10s = eng.step_tick(&mk_obs(12_000, 14, 5000, 86, 365, 1200));
+    let rows_10s = csv_of(&out_10s.events);
+    assert_eq!(rows_10s.len(), 1);
+    assert_eq!(rows_10s[0].note, "stock_tail");
+    assert_eq!(rows_10s[0].target_ma, 0);
+
+    // At t=14_000ms (only 2s later), SOC increments 86 -> 87 -> immediate `stock_tail` row!
+    let out_soc = eng.step_tick(&mk_obs(14_000, 14, 5000, 87, 362, 1150));
+    let rows_soc = csv_of(&out_soc.events);
+    assert_eq!(rows_soc.len(), 1);
+    assert_eq!(rows_soc[0].note, "stock_tail");
+    assert_eq!(rows_soc[0].soc, 87);
+    assert_eq!(rows_soc[0].target_ma, 0);
+
+    // At t=16_000ms (same SOC=87, dt=2s) -> throttled
+    assert!(csv_of(&eng.step_tick(&mk_obs(16_000, 14, 5000, 87, 360, 1100)).events).is_empty());
+
+    // Even if charger switches to DCP(4) 5V during tail, continues to 100%
+    let out_100 = eng.step_tick(&mk_obs(18_000, 4, 5000, 100, 340, 120));
+    let rows_100 = csv_of(&out_100.events);
+    assert_eq!(rows_100.len(), 1);
+    assert_eq!(rows_100[0].note, "stock_tail");
+    assert_eq!(rows_100[0].soc, 100);
+    assert_eq!(rows_100[0].chgtype, 4);
+
+    // Unplug exits cleanly with 0 trailing CSV rows
+    let mut unplug = mk_obs(20_000, 0, 0, 100, 340, 0);
+    unplug.usb_online = Some(false);
+    unplug.batt.as_mut().unwrap().wired_online = 0;
+    let out_unplug = eng.step_tick(&unplug);
+    assert_eq!(out_unplug.exit_code, Some(0));
+    assert!(csv_of(&out_unplug.events).is_empty());
+
+    // 3. ADSP symmetric LowTemp & HighTemp release semantics (single *_RELEASE row, no *_HOLD dup)
+    let (mut eng_t, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_t.step_tick(&mk_obs(1000, 14, 10_000, 50, 300, 5000));
+    assert!(eng_t.is_adsp_assist());
+    let out_lt = eng_t.step_tick(&mk_obs(2000, 14, 10_000, 50, 145, 3000));
+    let lt_rows = csv_of(&out_lt.events);
+    assert_eq!(lt_rows.len(), 1, "ADSP low-temp release must emit single CSV row: {:?}", lt_rows);
+    assert_eq!(lt_rows[0].note, "LOW_TEMP_RELEASE");
+    assert!(
+        out_lt.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("LOW_TEMP_RELEASE") && m.contains("adsp_vooc_assist"))),
+        "ADSP low-temp must log adsp_vooc_assist release: {:?}",
+        out_lt.events
+    );
+    assert!(csv_of(&eng_t.step_tick(&mk_obs(7000, 14, 5000, 50, 145, 1000)).events).is_empty());
+    let lt_tail = csv_of(&eng_t.step_tick(&mk_obs(12_000, 14, 5000, 50, 145, 1000)).events);
+    assert_eq!(lt_tail.len(), 1);
+    assert_eq!(lt_tail[0].note, "stock_tail");
+    assert_eq!(lt_tail[0].target_ma, 0);
+
+    // Warm up -> re-enter AdspVoocAssist -> HighTemp release (single HIGH_TEMP_RELEASE, no HIGH_TEMP_HOLD dup)
+    let _ = eng_t.step_tick(&mk_obs(17_000, 14, 10_000, 51, 200, 5000));
+    assert!(eng_t.is_adsp_assist());
+    let out_ht = eng_t.step_tick(&mk_obs(18_000, 14, 10_000, 51, 495, 5000));
+    assert!(out_ht.hw.ht_hold, "HighTemp hold must assert ht_hold marker");
+    let ht_rows = csv_of(&out_ht.events);
+    assert_eq!(ht_rows.len(), 1, "ADSP high-temp release must not emit duplicate HIGH_TEMP_HOLD: {:?}", ht_rows);
+    assert_eq!(ht_rows[0].note, "HIGH_TEMP_RELEASE");
+    let mut ht_hold_obs_5s = mk_obs(23_000, 14, 5000, 51, 496, 800);
+    ht_hold_obs_5s.ht_hold_exists = true;
+    assert!(csv_of(&eng_t.step_tick(&ht_hold_obs_5s).events).is_empty());
+    let mut ht_hold_obs_10s = mk_obs(28_000, 14, 5000, 51, 496, 800);
+    ht_hold_obs_10s.ht_hold_exists = true;
+    let ht_tail = csv_of(&eng_t.step_tick(&ht_hold_obs_10s).events);
+    assert_eq!(ht_tail.len(), 1);
+    assert_eq!(ht_tail[0].note, "stock_tail");
+    assert_eq!(ht_tail[0].target_ma, 0);
+
+    // 4. ADSP direct switch to DCP(4) & KernelSafety hard-stop release both emit ADSP_RELEASE
+    let (mut eng_dcp, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_dcp.step_tick(&mk_obs(1000, 14, 10_000, 88, 350, 4000));
+    assert!(eng_dcp.is_adsp_assist());
+    let out_dcp_rel = eng_dcp.step_tick(&mk_obs(2000, 4, 5000, 88, 350, 1200));
+    let dcp_rel_rows = csv_of(&out_dcp_rel.events);
+    assert_eq!(dcp_rel_rows.len(), 1);
+    assert_eq!(dcp_rel_rows[0].note, "ADSP_RELEASE");
+    assert_eq!(dcp_rel_rows[0].target_ma, 0);
+
+    let (mut eng_ks, _) = ControlEngine::new(cfg, policy, caps, true);
+    let _ = eng_ks.step_tick(&mk_obs(1000, 14, 10_000, 70, 350, 4000));
+    assert!(eng_ks.is_adsp_assist());
+    let mut ks_obs = mk_obs(2000, 14, 10_000, 70, 350, 0);
+    ks_obs.kernel_safety =
+        parse_kernel_safety_votes("VOOC_CURR: BTB_TEMP_OVER_VOTER:\t\ten=1 v=0\n");
+    let out_ks_rel = eng_ks.step_tick(&ks_obs);
+    let ks_rel_rows = csv_of(&out_ks_rel.events);
+    assert_eq!(ks_rel_rows.len(), 1);
+    assert_eq!(ks_rel_rows[0].note, "ADSP_RELEASE");
+    assert_eq!(ks_rel_rows[0].target_ma, 0);
+
+    // 5. compress_old_csvs() removes empty 2-line pure-DCP CSV and preserves engaged tail CSV
+    let empty_csv = env.log_dir.join("cvchg-run-1700000100.csv");
+    let valid_csv = env.log_dir.join("cvchg-run-1700000200.csv");
+    fs::write(
+        &empty_csv,
+        "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1700000100.0,init,,,,,,,start series=2S\n",
+    )
+    .unwrap();
+    fs::write(
+        &valid_csv,
+        "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+         1700000200.0,init,,,,,,,start series=2S\n\
+         1700000201.0,86,4400,-5000,380,10000,14,9100,adsp_assist ceil=9100\n\
+         1700000202.0,86,4380,-1400,375,5000,14,0,ADSP_RELEASE\n\
+         1700000212.0,87,4390,-1300,370,5000,4,0,stock_tail\n",
+    )
+    .unwrap();
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    ctl.compress_old_csvs();
+    assert!(!empty_csv.exists(), "2-line empty CSV must be removed by compress_old_csvs()");
+    assert!(
+        valid_csv.exists() || env.log_dir.join("cvchg-run-1700000200.csv.gz").exists(),
+        "engaged CSV with stock_tail must be preserved/compressed by compress_old_csvs()"
+    );
+
+    // 6. WebUI cmd_csv_read parses >200-row ADSP + stock_tail CSV cleanly:
+    //    preserves PROTO=14 (not overwritten by trailing DCP=4), preserves ADSP_RELEASE during
+    //    160-point downsampling, handles target_ma=0 without breaking peaks/stats/PROTECT_HITS.
+    let big_name = "cvchg-run-1799999916.csv";
+    let mut big = String::from(
+        "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1799999916.0,init,,,,,,,start series=2S\n",
+    );
+    for i in 0..150usize {
+        let ceil = 9100 - ((i % 45) as i64) * 100;
+        let soc = 30 + (i * 56 / 150);
+        big.push_str(&format!(
+            "{}.0,{},4350,-6000,380,10000,14,{},adsp_assist ceil={}\n",
+            1799999917 + i,
+            soc,
+            ceil,
+            ceil
+        ));
+    }
+    big.push_str("1800000067.0,86,4400,-1500,375,5000,14,0,ADSP_RELEASE\n");
+    for j in 0..60usize {
+        let soc = (86 + (j * 14 / 59)).min(100);
+        let ibat = 1400 - (j as i64) * 20;
+        big.push_str(&format!(
+            "{}.0,{},4450,-{},360,5000,4,0,stock_tail\n",
+            1800000077 + j * 10,
+            soc,
+            ibat
+        ));
+    }
+    fs::write(env.log_dir.join(big_name), &big).unwrap();
+    let (rc, wout) = dispatch_webui(&env, &["csv_read".into(), big_name.into()]);
+    assert_eq!(rc, 0, "csv_read failed: {}", wout);
+    assert!(wout.contains("RESULT=ok\n"), "{}", wout);
+    assert!(wout.contains("BAD_ROWS=0\n"), "{}", wout);
+    assert!(wout.contains("ROWS=211\n"), "{}", wout);
+    assert!(wout.contains("START_SOC=30\n"), "{}", wout);
+    assert!(wout.contains("END_SOC=100\n"), "{}", wout);
+    assert!(
+        wout.contains("PROTO=14\n"),
+        "trailing DCP(4) stock_tail must not overwrite session PROTO=14: {}",
+        wout
+    );
+    assert!(wout.contains("PEAK_MA=6000\n"), "{}", wout);
+    assert!(wout.contains("PROTECT_HITS=0\n"), "{}", wout);
+    assert!(
+        wout.contains(",ADSP_RELEASE\n"),
+        "160-point downsampling must retain ADSP_RELEASE (not crowded out by adsp_assist ceil=*)"
+    );
+    assert!(
+        wout.contains(",100,4450,-220,360,5000,4,0,stock_tail\n"),
+        "160-point downsampling must retain final 100% stock_tail row"
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_issue16_active_protos_terminate_tr_grace_plc_and_no_active_duplication() {
+    use crate::control::{ControlEngine, CsvRowData, TickEvent};
+
+    let policy = test_fixture_policy("PJZ110", "6.6-android15-8-4k").unwrap();
+    let cfg = Config::default_for(&policy);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: false,
+        ap_voocphy_known_adsp: true,
+        has_ufcs_pr: false,
+        has_ufcs_disable: true,
+        has_vooc_disable: true,
+        has_pps_disable: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        has_plc_force_buck: true,
+        has_shell_back_tz: true,
+    };
+
+    let csv_of = |events: &[TickEvent]| -> Vec<CsvRowData> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                TickEvent::Csv(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mk_ufcs = |now_ms: u64, vbus: i64, soc: i64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: soc,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 350,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // 1. TERMINATE -> DoneFull (sleep_ms=0 immediate spin must NOT duplicate CSV; +10s writes stock_tail)
+    let (mut eng_term, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let out1 = eng_term.step_tick(&mk_ufcs(1000, 9100, 100, 4555, 900));
+    assert!(eng_term.is_engaged());
+    assert!(csv_of(&out1.events).iter().all(|r| r.note != "stock_tail"));
+
+    let out2 = eng_term.step_tick(&mk_ufcs(2000, 9100, 100, 4555, 900));
+    assert_eq!(csv_of(&out2.events).len(), 1);
+    assert!(csv_of(&out2.events)[0].note.starts_with("adj="));
+
+    // Tick 3 (term_count=3) triggers TERMINATE -> enters DoneFull with sleep_ms=0 and emits TERMINATE
+    let out3 = eng_term.step_tick(&mk_ufcs(3000, 9100, 100, 4555, 900));
+    assert_eq!(eng_term.phase_name(), "done_full");
+    assert_eq!(out3.sleep_ms, 0);
+    let r3 = csv_of(&out3.events);
+    assert_eq!(r3.len(), 1);
+    assert_eq!(r3[0].note, "TERMINATE");
+    assert_eq!(r3[0].target_ma, 0);
+
+    // Immediate next tick (t=3100ms): same phase "done_full", same SOC -> 0 duplicate rows!
+    let out4 = eng_term.step_tick(&mk_ufcs(3100, 5000, 100, 4520, 100));
+    assert!(csv_of(&out4.events).is_empty(), "immediate DoneFull tick must not duplicate CSV");
+    // +5s (t=8000ms): still throttled
+    assert!(csv_of(&eng_term.step_tick(&mk_ufcs(8000, 5000, 100, 4520, 80)).events).is_empty());
+    // +10s (t=13_000ms): emits stock_tail!
+    let r5 = csv_of(&eng_term.step_tick(&mk_ufcs(13_000, 5000, 100, 4520, 50)).events);
+    assert_eq!(r5.len(), 1);
+    assert_eq!(r5[0].note, "stock_tail");
+    assert_eq!(r5[0].target_ma, 0);
+
+    // 1b. TERMINATE_TAIL fallback (SOC=99, ibat<=350mA for 30s) -> TERMINATE_TAIL then throttled stock_tail
+    let (mut eng_tail, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_tail.step_tick(&mk_ufcs(1000, 9100, 99, 4555, 300));
+    let out_tt = eng_tail.step_tick(&mk_ufcs(32_000, 9100, 99, 4555, 300));
+    assert_eq!(eng_tail.phase_name(), "done_full");
+    let r_tt = csv_of(&out_tt.events);
+    assert_eq!(r_tt.len(), 1);
+    assert_eq!(r_tt[0].note, "TERMINATE_TAIL");
+    assert_eq!(r_tt[0].target_ma, 0);
+    assert!(csv_of(&eng_tail.step_tick(&mk_ufcs(32_100, 5000, 99, 4530, 150)).events).is_empty());
+    let r_tt_soc = csv_of(&eng_tail.step_tick(&mk_ufcs(35_000, 5000, 100, 4530, 100)).events);
+    assert_eq!(r_tt_soc.len(), 1);
+    assert_eq!(r_tt_soc[0].note, "stock_tail");
+    assert_eq!(r_tt_soc[0].soc, 100);
+
+    // 2. TR_GRACE_EXIT -> Idle -> low-freq stock_tail
+    let (mut eng_tr, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_tr.step_tick(&mk_ufcs(1000, 9000, 40, 4100, 4000));
+    assert!(eng_tr.is_engaged());
+    let _ = eng_tr.finish_timer_reset(
+        Some(BatteryLog {
+            charge_type: 4,
+            wired_online: 1,
+            wired_vbus_mv: 5000,
+            ui_soc: 40,
+            vbat_mv: 4050,
+            ibat_ma: 1000,
+            batt_temp: 350,
+            ..Default::default()
+        }),
+        6000,
+        false,
+        2000,
+        12,
+        true,
+    );
+    let out_grace = eng_tr.step_tick(&mk_ufcs(14_500, 5000, 40, 4050, 1000));
+    let rg = csv_of(&out_grace.events);
+    assert_eq!(rg.len(), 1);
+    assert_eq!(rg[0].note, "TR_GRACE_EXIT");
+    assert_eq!(eng_tr.phase_name(), "idle");
+    assert!(csv_of(&eng_tr.step_tick(&mk_ufcs(18_500, 5000, 40, 4050, 1000)).events).is_empty());
+    let rg_tail = csv_of(&eng_tr.step_tick(&mk_ufcs(24_500, 5000, 40, 4060, 1000)).events);
+    assert_eq!(rg_tail.len(), 1);
+    assert_eq!(rg_tail[0].note, "stock_tail");
+    assert_eq!(rg_tail[0].target_ma, 0);
+
+    // 3. PlcBypass after engage (with wired_online=0, usb_online=Some(true)) -> PLC_BYPASS then stock_tail
+    let (mut eng_plc, _) = ControlEngine::new(cfg, policy, caps, true);
+    let _ = eng_plc.step_tick(&mk_ufcs(1000, 9000, 60, 4200, 4000));
+    assert!(eng_plc.is_engaged());
+    let mk_plc = |now_ms: u64| {
+        let mut o = mk_ufcs(now_ms, 5000, 60, 4150, 0);
+        o.batt.as_mut().unwrap().wired_online = 0;
+        o.plc_on = true;
+        o.plc_status = "2".to_string();
+        o
+    };
+    let out_plc = eng_plc.step_tick(&mk_plc(2000));
+    let rp = csv_of(&out_plc.events);
+    assert_eq!(rp.len(), 1);
+    assert_eq!(rp[0].note, "PLC_BYPASS");
+    assert!(csv_of(&eng_plc.step_tick(&mk_plc(6000)).events).is_empty());
+    let rp_tail = csv_of(&eng_plc.step_tick(&mk_plc(12_000)).events);
+    assert_eq!(rp_tail.len(), 1);
+    assert_eq!(rp_tail[0].note, "stock_tail");
+    assert_eq!(rp_tail[0].target_ma, 0);
 }

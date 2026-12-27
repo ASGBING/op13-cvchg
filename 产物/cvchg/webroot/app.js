@@ -222,7 +222,16 @@
     LOW_TEMP_HOLD:     "低温保持",
     LOW_TEMP_RESUME:   "低温恢复",
     HIGH_R_MODE:       "高内阻保守模式",
+    ADSP_RELEASE:      "ADSP 释放交还原厂",
     TERMINATE:         "满充终止",
+    TERMINATE_TAIL:    "满充收尾交还原厂",
+    PLC_BYPASS:        "旁路供电交还原厂",
+    PLC_RESUME:        "旁路结束恢复接管",
+    TFG_PROTECT:       "保护板过温降流",
+    CP_HEADROOM:       "电荷泵压差降流",
+    HW_TRIP:           "硬件过压跳脱降流",
+    stock_tail:        "原厂收尾续录",
+    stock:             "原厂供电续录",
     ENGAGE:            "开始接管"
   };
 
@@ -3410,6 +3419,8 @@
         break;
       }
     }
+    var mAdsp = /^adsp_assist\s+ceil=(\d+)/.exec(raw);
+    if (mAdsp) return "ADSP 温控上限 " + mAdsp[1] + " mA";
     var mAdj = /adj=(-?\d+)/.exec(raw);
     var mErr = /err=(-?\d+)/.exec(raw);
     if (mAdj) out.push("每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%");

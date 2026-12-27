@@ -42,8 +42,9 @@ pub use engine::{
 };
 #[cfg(test)]
 pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage,
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage, StockCsvTracker,
     ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
+    STOCK_CSV_INTERVAL_MS,
 };
 #[cfg(test)]
 pub use pid::{
@@ -946,7 +947,7 @@ impl Controller {
         }
     }
 
-    fn compress_old_csvs(&self) {
+    pub(crate) fn compress_old_csvs(&self) {
         let gzip_cmd = find_cmd("gzip");
         let Ok(entries) = fs::read_dir(&self.env.log_dir) else { return };
         for entry in entries.flatten() {
