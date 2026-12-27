@@ -467,6 +467,45 @@
       csPill.textContent = "生效 " + effS + "S · " + cfgS;
     }
 
+    var uvInfo = P.getUvInfo(d);
+    var uvDesc = P.describeUvStatus(d);
+    if ($("uvUnlockSwitch")) $("uvUnlockSwitch").disabled = !uvInfo.supported;
+    if ($("uvNoSuperPsSwitch")) $("uvNoSuperPsSwitch").disabled = !uvInfo.supported;
+    if ($("uvStatusPill")) {
+      $("uvStatusPill").className = "mini-tag " + uvDesc.cls;
+      $("uvStatusPill").textContent = uvDesc.pill;
+    }
+    U.setText("uvUnlockDesc", uvDesc.desc);
+    if ($("uvTargetSub")) {
+      if (uvInfo.supported) {
+        var origSub = uvInfo.origVbat0 > 0 ? (" · 原厂档 " + uvInfo.origVbat0 + "mV") : "";
+        $("uvTargetSub").textContent = "安全范围 " + uvInfo.minMv + "–" + uvInfo.maxMv + "mV · 标称下限 " + uvInfo.uvThr + "mV" + origSub;
+      } else {
+        $("uvTargetSub").textContent = uvInfo.conflict !== "none"
+          ? ("已由独立模块 " + uvInfo.conflict + " 接管")
+          : "当前设备不支持（已锁定）";
+      }
+    }
+    if ($("uvPolicyPill")) {
+      var pEl = $("uvPolicyPill");
+      if (!uvInfo.supported) {
+        pEl.className = "mini-tag gray";
+        pEl.textContent = "不可用";
+      } else if (uvInfo.policyApplied) {
+        pEl.className = "mini-tag green";
+        pEl.textContent = "已禁用 1% 省电";
+      } else if (uvInfo.policyWarn) {
+        pEl.className = "mini-tag amber";
+        pEl.textContent = "策略未就绪";
+      } else if (uvInfo.cfgEnable && uvInfo.cfgNoSuperPs) {
+        pEl.className = "mini-tag blue";
+        pEl.textContent = "待同步";
+      } else {
+        pEl.className = "mini-tag gray";
+        pEl.textContent = "未启用";
+      }
+    }
+
     var cfgLadderOn = d.CFG_LADDER_HOOK_ENABLE === "1";
     var cfgFullOn   = d.CFG_FULL_HOOK_ENABLE === "1";
     if ($("ladderSwitch")) $("ladderSwitch").disabled = !ctx.hookLoaded;
@@ -658,6 +697,11 @@
       }
       U.renderKvTwoLine($("guardState"), tfgPart + " · 壳温" + shInfo2.short, tfgDetail);
     }
+
+    if ($("uvDiagState")) {
+      var uvD = P.describeUvStatus(d);
+      U.renderKvTwoLine($("uvDiagState"), uvD.diagMain, uvD.diagSub);
+    }
   }
 
   function renderStatus(d) {
@@ -672,6 +716,8 @@
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "0" ? "0" : "1";
     d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
     d.CFG_NIGHT_THERMAL_ENABLE = d.CFG_NIGHT_THERMAL_ENABLE === "1" ? "1" : "0";
+    d.CFG_UV_UNLOCK_ENABLE = d.CFG_UV_UNLOCK_ENABLE === "1" ? "1" : "0";
+    d.CFG_UV_NO_SUPER_PS   = d.CFG_UV_NO_SUPER_PS   === "0" ? "0" : "1";
     if (d.CFG_CELL_SERIES !== "1" && d.CFG_CELL_SERIES !== "2") d.CFG_CELL_SERIES = "0";
 
     state.status = d;

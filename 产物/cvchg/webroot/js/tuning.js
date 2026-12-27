@@ -10,6 +10,7 @@
   var $ = U.$;
 
   var pps55wAutoBumpedFrom = null;
+  var lastUvPresetKey = "";
 
   // ---- ColorOS 17 / iOS 风格 24 小时制无限循环 3D 滚轮时间选择器（零依赖）----
   var tpTargetId = "";
@@ -256,6 +257,70 @@
     U.setText("svoocCapMaxSub", "500 – 12700 mA（100mA 步进）");
     U.setText("warmDesc", "覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
     U.setText("hvBaselineDesc", "默认按机型基线锁定，解锁后可修改");
+
+    var uv = P.getUvInfo(d || state.status);
+    var uvInput = $("inUvTargetMv");
+    if (uvInput) {
+      if (uv.supported && uv.minMv > 0 && uv.maxMv > 0) {
+        uvInput.min = String(uv.minMv);
+        uvInput.max = String(uv.maxMv);
+      } else {
+        uvInput.min = "2450";
+        uvInput.max = "3300";
+      }
+      uvInput.disabled = !uv.supported;
+    }
+    renderUvPresets(uv);
+    syncUvBelowThrHint(uv);
+  }
+
+  function renderUvPresets(uv) {
+    var wrap = $("uvPresetWrap");
+    var row = $("uvPresetRow");
+    if (!wrap || !row) return;
+    var pts = P.uvQuickPresets(uv);
+    if (!uv.supported || !pts.length) {
+      wrap.hidden = true;
+      lastUvPresetKey = "";
+      return;
+    }
+    wrap.hidden = false;
+    var key = pts.join(",");
+    if (key !== lastUvPresetKey) {
+      lastUvPresetKey = key;
+      var frag = document.createDocumentFragment();
+      for (var i = 0; i < pts.length; i++) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip-btn";
+        btn.setAttribute("data-uv-mv", String(pts[i]));
+        btn.textContent = pts[i] + "mV";
+        frag.appendChild(btn);
+      }
+      row.replaceChildren(frag);
+    }
+    var curVal = $("inUvTargetMv") ? Math.round(P.num($("inUvTargetMv").value, uv.displayTarget)) : uv.displayTarget;
+    var btns = row.querySelectorAll(".chip-btn[data-uv-mv]");
+    for (var j = 0; j < btns.length; j++) {
+      var on = P.num(btns[j].getAttribute("data-uv-mv"), 0) === curVal;
+      btns[j].classList.toggle("active", on);
+      btns[j].setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  }
+
+  function syncUvBelowThrHint(uv) {
+    var hint = $("uvBelowThrHint");
+    if (!hint) return;
+    if (!uv || !uv.supported || uv.uvThr <= 0 || !$("inUvTargetMv")) {
+      hint.hidden = true;
+      return;
+    }
+    var cur = Math.round(P.num($("inUvTargetMv").value, uv.displayTarget));
+    var show = cur > 0 && cur < uv.uvThr;
+    hint.hidden = !show;
+    if (show) {
+      hint.textContent = "低于本机 DTBO 标称下限 " + uv.uvThr + "mV，请确认电芯耐受能力";
+    }
   }
 
   function syncFsRecoverMax(warnMv) {
@@ -352,9 +417,17 @@
     baseline.NIGHT_THERMAL_END = ne;
     if ($("inNightStart")) $("inNightStart").value = P.formatHhmm(ns, 2300);
     if ($("inNightEnd")) $("inNightEnd").value = P.formatHhmm(ne, 700);
+    var uv = P.getUvInfo(d);
+    baseline.UV_TARGET_MV = uv.cfgTarget;
+    baseline._UV_DISPLAY_MV = uv.supported && uv.displayTarget > 0 ? uv.displayTarget : 0;
+    if ($("inUvTargetMv")) {
+      $("inUvTargetMv").value = baseline._UV_DISPLAY_MV > 0 ? String(baseline._UV_DISPLAY_MV) : "";
+    }
     state.formBaseline = baseline;
     pps55wAutoBumpedFrom = null;
     syncFsRecoverMax(baseline.WARN_ZONE);
+    renderUvPresets(uv);
+    syncUvBelowThrHint(uv);
     setDirty(false);
   }
 
@@ -384,6 +457,12 @@
     if (base.NIGHT_THERMAL_END !== undefined && $("inNightEnd")) {
       $("inNightEnd").value = P.formatHhmm(base.NIGHT_THERMAL_END, 700);
     }
+    if (base._UV_DISPLAY_MV !== undefined && $("inUvTargetMv")) {
+      $("inUvTargetMv").value = base._UV_DISPLAY_MV > 0 ? String(base._UV_DISPLAY_MV) : "";
+    }
+    var uv = P.getUvInfo(state.status);
+    renderUvPresets(uv);
+    syncUvBelowThrHint(uv);
     syncFsRecoverMax(base.WARN_ZONE);
     updateCollapsibleBadges();
   }
@@ -423,6 +502,11 @@
     }
     if (kvMap.hasOwnProperty("NIGHT_THERMAL_END")) {
       state.formBaseline.NIGHT_THERMAL_END = Math.round(P.num(kvMap.NIGHT_THERMAL_END, 700));
+    }
+    if (kvMap.hasOwnProperty("UV_TARGET_MV")) {
+      var uvt = Math.round(P.num(kvMap.UV_TARGET_MV, 0));
+      state.formBaseline.UV_TARGET_MV = uvt;
+      if (uvt > 0) state.formBaseline._UV_DISPLAY_MV = uvt;
     }
     if (kvMap.hasOwnProperty("WARN_ZONE")) {
       syncFsRecoverMax(state.formBaseline.WARN_ZONE);
@@ -477,6 +561,12 @@
     }
     if (base.NIGHT_THERMAL_END !== undefined && $("inNightEnd")) {
       if ($("inNightEnd").value !== P.formatHhmm(base.NIGHT_THERMAL_END, 700)) return true;
+    }
+    if ($("inUvTargetMv") && !$("inUvTargetMv").disabled && base._UV_DISPLAY_MV > 0) {
+      var uvRaw = String($("inUvTargetMv").value || "").trim();
+      if (!uvRaw) return true;
+      var uvCur = Math.round(Number(uvRaw));
+      if (!isFinite(uvCur) || uvCur !== base._UV_DISPLAY_MV) return true;
     }
     return false;
   }
@@ -557,7 +647,9 @@
       if (P.isCmdOk(res, kv)) {
         syncBaselineFromPairs(pairs);
         if (!opts.keepDirty) setDirty(isFormDirty());
-        if (kv.DEFERRED_HIGH_TEMP === "1") {
+        if (kv.UV_POLICY_WARN) {
+          U.toast("配置已生效；1% 超级省电策略未就绪 (" + kv.UV_POLICY_WARN + ")");
+        } else if (kv.DEFERRED_HIGH_TEMP === "1") {
           U.toast("配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效");
         } else if (kv.REPLUG_REQUIRED === "1") {
           U.toast("配置已保存，请物理重新拔插充电器使其生效");
@@ -656,6 +748,34 @@
     U.onEl("bypassBuckSwitch", "click", function () {
       if (!state.status || state.status.CAPS_PLC_BUCK === "0" || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
       togglePendingSwitch("bypassBuckSwitch");
+    });
+    U.onEl("uvUnlockSwitch", "click", function () {
+      var uv = P.getUvInfo(state.status);
+      if (!uv.supported) return;
+      togglePendingSwitch("uvUnlockSwitch");
+    });
+    U.onEl("uvNoSuperPsSwitch", "click", function () {
+      var uv = P.getUvInfo(state.status);
+      if (!uv.supported) return;
+      togglePendingSwitch("uvNoSuperPsSwitch");
+    });
+    U.onEl("uvPresetRow", "click", function (e) {
+      var uv = P.getUvInfo(state.status);
+      if (!uv.supported || !$("inUvTargetMv")) return;
+      var btn = e.target && e.target.closest ? e.target.closest(".chip-btn[data-uv-mv]") : null;
+      if (!btn) return;
+      var mv = P.num(btn.getAttribute("data-uv-mv"), 0);
+      if (mv >= uv.minMv && mv <= uv.maxMv) {
+        $("inUvTargetMv").value = String(mv);
+        renderUvPresets(uv);
+        syncUvBelowThrHint(uv);
+        setDirty(isFormDirty());
+      }
+    });
+    U.onEl("inUvTargetMv", "input", function () {
+      var uv = P.getUvInfo(state.status);
+      renderUvPresets(uv);
+      syncUvBelowThrHint(uv);
     });
     U.onEl("cellSeriesGroup", "click", function (e) {
       if (!state.status) return;
@@ -775,8 +895,30 @@
       var touchedNightWin = (base.NIGHT_THERMAL_START === undefined || nStart !== base.NIGHT_THERMAL_START)
         || (base.NIGHT_THERMAL_END === undefined || nEnd !== base.NIGHT_THERMAL_END);
 
+      var uvInfo = P.getUvInfo(state.status);
+      var touchedUv = (vals.UV_UNLOCK_ENABLE !== (base.UV_UNLOCK_ENABLE !== undefined ? base.UV_UNLOCK_ENABLE : 0))
+        || (vals.UV_NO_SUPER_PS !== (base.UV_NO_SUPER_PS !== undefined ? base.UV_NO_SUPER_PS : 1));
+      vals.UV_TARGET_MV = base.UV_TARGET_MV !== undefined ? base.UV_TARGET_MV : 0;
+      if (uvInfo.supported && $("inUvTargetMv") && !$("inUvTargetMv").disabled) {
+        var uvVal = readNumInput("inUvTargetMv", "目标关机电压", 1);
+        if (uvVal === null) return;
+        if (base._UV_DISPLAY_MV > 0 && uvVal !== base._UV_DISPLAY_MV) {
+          vals.UV_TARGET_MV = uvVal;
+          pairs.push("UV_TARGET_MV=" + uvVal);
+          touchedUv = true;
+        } else if (vals.UV_UNLOCK_ENABLE === 1 && base.UV_TARGET_MV === 0 && uvVal !== uvInfo.defaultTarget) {
+          vals.UV_TARGET_MV = uvVal;
+          pairs.push("UV_TARGET_MV=" + uvVal);
+          touchedUv = true;
+        }
+      }
+
       var pol = P.getPolicy(state.status);
-      var errMsg = P.validateConfBeforeSave(vals, pol, { touchedNightWin: touchedNightWin });
+      var errMsg = P.validateConfBeforeSave(vals, pol, {
+        touchedNightWin: touchedNightWin,
+        touchedUv: touchedUv,
+        uvInfo: uvInfo
+      });
       if (errMsg) {
         U.toast(errMsg);
         return;

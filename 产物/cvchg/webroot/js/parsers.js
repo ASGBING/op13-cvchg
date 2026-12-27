@@ -106,12 +106,135 @@
     };
   }
 
+  function getUvInfo(d) {
+    var s = d || {};
+    var conflict = String(s.UV_CONFLICT || "none").trim();
+    if (!conflict) conflict = "none";
+    var supported = s.UV_SUPPORTED === "1" && conflict === "none";
+    var reason = String(s.UV_UNSUPPORTED_REASON || (supported ? "none" : "no_ddrc_table")).trim();
+    var uvThr = num(s.UV_UV_THR_MV, 0);
+    var freshV0 = num(s.UV_FRESH_V0_MV, 0);
+    var freshV1 = num(s.UV_FRESH_V1_MV, 0);
+    var minMv = num(s.UV_MIN_MV, 0);
+    var maxMv = num(s.UV_MAX_MV, 0);
+    var defaultTarget = num(s.UV_DEFAULT_TARGET_MV, 0);
+    var active = supported && s.UV_ACTIVE === "1";
+    var targetEff = num(s.UV_TARGET_EFF_MV, 0);
+    var effShutdown = num(s.UV_EFF_SHUTDOWN_MV, 0);
+    var origVbat0 = num(s.UV_ORIG_VBAT0_MV, 0);
+    var vbatUv = num(s.UV_VBAT_UV_MV, 0);
+    var policyApplied = s.UV_POLICY_APPLIED === "1";
+    var policyWarn = String(s.UV_POLICY_WARN || "").trim();
+    var cfgEnable = s.CFG_UV_UNLOCK_ENABLE === "1";
+    var cfgTarget = Math.round(num(s.CFG_UV_TARGET_MV, 0));
+    var cfgNoSuperPs = s.CFG_UV_NO_SUPER_PS !== "0";
+    var displayTarget = cfgTarget > 0 ? cfgTarget : defaultTarget;
+    return {
+      supported: supported,
+      reason: reason,
+      conflict: conflict,
+      uvThr: uvThr,
+      freshV0: freshV0,
+      freshV1: freshV1,
+      minMv: minMv,
+      maxMv: maxMv,
+      defaultTarget: defaultTarget,
+      active: active,
+      targetEff: targetEff,
+      effShutdown: effShutdown,
+      origVbat0: origVbat0,
+      vbatUv: vbatUv,
+      policyApplied: policyApplied,
+      policyWarn: policyWarn,
+      cfgEnable: cfgEnable,
+      cfgTarget: cfgTarget,
+      cfgNoSuperPs: cfgNoSuperPs,
+      displayTarget: displayTarget
+    };
+  }
+
+  function uvQuickPresets(uv) {
+    if (!uv || !uv.supported || uv.minMv <= 0 || uv.maxMv <= 0 || uv.maxMv < uv.minMv) return [];
+    var lo = uv.minMv;
+    var hi = uv.maxMv;
+    var pts = [lo];
+    function pushMid(v) {
+      var c = Math.floor(v / 10) * 10;
+      if (c > lo && c < hi && pts.indexOf(c) < 0) pts.push(c);
+    }
+    if (uv.uvThr > lo && uv.uvThr < hi) pushMid(uv.uvThr);
+    var mid = Math.floor(((lo + hi) / 2) / 50) * 50;
+    if (mid > lo + 40 && mid < hi - 40) pushMid(mid);
+    if (uv.freshV0 > lo && uv.freshV0 < hi) pushMid(uv.freshV0);
+    pts.sort(function (a, b) { return a - b; });
+    if (hi > lo) {
+      if (pts.length > 3) pts = pts.slice(0, 3);
+      if (pts.indexOf(hi) < 0) pts.push(hi);
+    }
+    return pts;
+  }
+
+  function describeUvStatus(d) {
+    var uv = getUvInfo(d);
+    if (uv.conflict !== "none") {
+      return {
+        cls: "amber",
+        pill: "与 " + uv.conflict + " 冲突让渡",
+        desc: "检测到独立解容模块 " + uv.conflict + " 已启用，内置 Mode A1 已自动让渡且绝不覆写对方投票",
+        diagMain: "已让渡 (" + uv.conflict + ")",
+        diagSub: "检测到独立解容模块运行中"
+      };
+    }
+    if (!uv.supported) {
+      var noVot = uv.reason === "no_votable";
+      return {
+        cls: "gray",
+        pill: noVot ? "无投票节点" : "非硅碳不支持",
+        desc: noVot
+          ? "未检测到 GAUGE_SHUTDOWN_VOLTAGE 投票器，当前平台不支持"
+          : "设备树未检测到硅碳 ddrc_strategy 表，出于电芯安全已禁止启用",
+        diagMain: noVot ? "节点缺失" : "非硅碳不支持",
+        diagSub: noVot ? "缺少 GAUGE_SHUTDOWN_VOLTAGE" : "无 ddrc_strategy 表（安全拒启）"
+      };
+    }
+    var origText = uv.origVbat0 > 0 ? ("原厂实时档 " + uv.origVbat0 + "mV") : ("0循环基准 " + uv.freshV0 + "mV");
+    if (uv.active) {
+      var curMv = uv.effShutdown || uv.targetEff || uv.defaultTarget;
+      return {
+        cls: "green",
+        pill: "已生效 " + curMv + "mV",
+        desc: "纯用户态覆写关机门槛（免 .ko · 零写芯片 · 卸载无残留）· " + origText,
+        diagMain: "已生效 " + curMv + "mV",
+        diagSub: origText + " · 1%省电" + (uv.policyApplied ? "已禁用" : (uv.cfgNoSuperPs ? "待同步" : "原厂"))
+      };
+    }
+    if (uv.cfgEnable) {
+      return {
+        cls: "blue",
+        pill: "待服务同步",
+        desc: "已配置目标 " + (uv.targetEff || uv.defaultTarget) + "mV，将在服务同步后生效 · " + origText,
+        diagMain: "待服务同步",
+        diagSub: "目标 " + (uv.targetEff || uv.defaultTarget) + "mV · " + origText
+      };
+    }
+    return {
+      cls: "gray",
+      pill: "原厂默认" + (uv.origVbat0 > 0 ? (" (" + uv.origVbat0 + "mV)") : ""),
+      desc: "纯用户态下调软件欠压关机门槛（免 .ko · 零写芯片 · 卸载无残留）· 范围 " + uv.minMv + "–" + uv.maxMv + "mV",
+      diagMain: "未启用 (原厂)",
+      diagSub: origText + " · 范围 " + uv.minMv + "–" + uv.maxMv + "mV"
+    };
+  }
+
   function formatCmdError(res, kv, fallbackMsg, statusObj) {
     var code = (kv && (kv.CODE || kv.ERR)) || (res && res.err) || "";
     var pol = getPolicy(statusObj);
+    var uv = getUvInfo(statusObj);
     var base;
     if (code === "pps_sp_needs_ladder") {
       base = "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV";
+    } else if (code === "uv_target_out_of_range" && uv.minMv > 0 && uv.maxMv > 0) {
+      base = "目标关机电压需在本机 DTBO 安全范围 " + uv.minMv + "–" + uv.maxMv + "mV 内";
     } else if (code === "invalid_temp_bounds") {
       base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
@@ -329,14 +452,33 @@
     parts.push(valOr(d.CFG_NIGHT_THERMAL_START, "2300"));
     parts.push(valOr(d.CFG_NIGHT_THERMAL_END, "700"));
     parts.push(valOr(d.CFG_CELL_SERIES, "0"));
+    parts.push(valOr(d.CFG_UV_TARGET_MV, "0"));
+    parts.push(valOr(d.UV_SUPPORTED, "0"));
+    parts.push(valOr(d.UV_MIN_MV, "0"));
+    parts.push(valOr(d.UV_MAX_MV, "0"));
     return parts.join("|");
   }
 
   // 完整跨键预校验（与 src/rust/config.rs Config::validate_for 一致），返回错误文案或 null
   function validateConfBeforeSave(vals, pol, opts) {
     var touchedNightWin = !!(opts && opts.touchedNightWin);
+    var touchedUv = !!(opts && opts.touchedUv);
+    var uvInfo = opts && opts.uvInfo;
     if (vals.NIGHT_THERMAL_START === vals.NIGHT_THERMAL_END && (vals.NIGHT_THERMAL_ENABLE === 1 || touchedNightWin)) {
       return "夜间温控开始时间与结束时间不能相同";
+    }
+    if (touchedUv && uvInfo) {
+      if (vals.UV_UNLOCK_ENABLE === 1) {
+        if (uvInfo.conflict && uvInfo.conflict !== "none") {
+          return "检测到独立解容模块 (" + uvInfo.conflict + ") 已启用，内置 Mode A1 已自动让渡";
+        }
+        if (!uvInfo.supported) {
+          return C.ERR_MAP.uv_unsupported_device;
+        }
+      }
+      if (uvInfo.supported && vals.UV_TARGET_MV > 0 && (vals.UV_TARGET_MV < uvInfo.minMv || vals.UV_TARGET_MV > uvInfo.maxMv)) {
+        return "目标关机电压需在本机安全范围 " + uvInfo.minMv + "–" + uvInfo.maxMv + "mV 内";
+      }
     }
     if (vals.UFCS_ENABLE === 0 && vals.VOOC_ENABLE === 0 && vals.PPS_ENABLE === 0) {
       return "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS";
@@ -578,6 +720,9 @@
     canUseSvoocAccel: canUseSvoocAccel,
     liveProtoName: liveProtoName,
     getPolicy: getPolicy,
+    getUvInfo: getUvInfo,
+    uvQuickPresets: uvQuickPresets,
+    describeUvStatus: describeUvStatus,
     formatCmdError: formatCmdError,
     parseFullStat: parseFullStat,
     parseWarmStat: parseWarmStat,
