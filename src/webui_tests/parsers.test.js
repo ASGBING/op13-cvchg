@@ -185,7 +185,7 @@ test("adv formatting, HHMM helpers, CSV filtering, and protocol labels work clea
   assert.equal(C.PROTO_MAP["15"], "UFCS");
 });
 
-test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported, conflict, and active states", () => {
+test("Mode A1 getUvInfo and describeUvStatus cover unsupported, conflict, and active states", () => {
   // Unsupported (no ddrc_strategy table)
   const noDdrc = P.describeUvStatus({ UV_SUPPORTED: "0", UV_UNSUPPORTED_REASON: "no_ddrc_table" });
   assert.equal(noDdrc.cls, "gray");
@@ -194,7 +194,7 @@ test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported,
 
   // Unsupported (missing GAUGE_SHUTDOWN_VOLTAGE)
   const noVot = P.describeUvStatus({ UV_SUPPORTED: "0", UV_UNSUPPORTED_REASON: "no_votable" });
-  assert.equal(noVot.pill, "无投票节点");
+  assert.equal(noVot.pill, "缺少控制节点");
   assert.equal(noVot.diagMain, "节点缺失");
 
   // Conflict overrides UV_SUPPORTED=1 and UV_ACTIVE=1 (fail-closed)
@@ -203,7 +203,6 @@ test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported,
   assert.equal(conflictInfo.supported, false);
   assert.equal(conflictInfo.active, false);
   assert.equal(conflictInfo.conflict, "uvctl");
-  assert.deepEqual(P.uvQuickPresets(conflictInfo), []);
   const conflictDesc = P.describeUvStatus(conflictStatus);
   assert.equal(conflictDesc.cls, "amber");
   assert.match(conflictDesc.pill, /uvctl/);
@@ -225,7 +224,6 @@ test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported,
   });
   assert.equal(inactiveInfo.supported, true);
   assert.equal(inactiveInfo.displayTarget, 2800);
-  assert.deepEqual(P.uvQuickPresets(inactiveInfo), [2500, 2800, 3000, 3150]);
   const inactiveDesc = P.describeUvStatus({
     UV_SUPPORTED: "1",
     UV_MIN_MV: "2500",
@@ -284,10 +282,6 @@ test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported,
     CFG_UV_NO_SUPER_PS: "0"
   });
   assert.match(activeStockPol.diagSub, /原厂$/);
-
-  // Preset boundary: min === max yields single point
-  assert.deepEqual(P.uvQuickPresets({ supported: true, minMv: 2800, maxMv: 2800, uvThr: 2800, freshV0: 2800 }), [2800]);
-  assert.deepEqual(P.uvQuickPresets({ supported: false, minMv: 2500, maxMv: 3100 }), []);
 });
 
 test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect migration and safety bounds", () => {
@@ -345,7 +339,7 @@ test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect m
   assert.equal(P.formatCmdError({ code: 1 }, { CODE: "uv_voltage_unavailable" }, "fallback", {}), C.ERR_MAP.uv_voltage_unavailable);
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", { UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100" }),
-    "目标关机电压需在本机 DTBO 安全范围 2500–3100mV 内"
+    "目标关机电压需在本机安全范围 2500–3100mV 内"
   );
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", {}),

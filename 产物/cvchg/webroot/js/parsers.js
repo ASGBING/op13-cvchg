@@ -153,35 +153,14 @@
     };
   }
 
-  function uvQuickPresets(uv) {
-    if (!uv || !uv.supported || uv.minMv <= 0 || uv.maxMv <= 0 || uv.maxMv < uv.minMv) return [];
-    var lo = uv.minMv;
-    var hi = uv.maxMv;
-    var pts = [lo];
-    function pushMid(v) {
-      var c = Math.floor(v / 10) * 10;
-      if (c > lo && c < hi && pts.indexOf(c) < 0) pts.push(c);
-    }
-    if (uv.uvThr > lo && uv.uvThr < hi) pushMid(uv.uvThr);
-    var mid = Math.floor(((lo + hi) / 2) / 50) * 50;
-    if (mid > lo + 40 && mid < hi - 40) pushMid(mid);
-    if (uv.freshV0 > lo && uv.freshV0 < hi) pushMid(uv.freshV0);
-    pts.sort(function (a, b) { return a - b; });
-    if (hi > lo) {
-      if (pts.length > 3) pts = pts.slice(0, 3);
-      if (pts.indexOf(hi) < 0) pts.push(hi);
-    }
-    return pts;
-  }
-
   function describeUvStatus(d) {
     var uv = getUvInfo(d);
     if (uv.conflict !== "none") {
       return {
         cls: "amber",
-        pill: "与 " + uv.conflict + " 冲突让渡",
-        desc: "检测到独立解容模块 " + uv.conflict + " 已启用，内置 Mode A1 已自动让渡且绝不覆写对方投票",
-        diagMain: "已让渡 (" + uv.conflict + ")",
+        pill: "与 " + uv.conflict + " 冲突停用",
+        desc: "检测到独立解容模块 " + uv.conflict + " 已启用，当前功能已自动停用避免冲突",
+        diagMain: "已停用 (" + uv.conflict + ")",
         diagSub: "检测到独立解容模块运行中"
       };
     }
@@ -189,21 +168,21 @@
       var noVot = uv.reason === "no_votable";
       return {
         cls: "gray",
-        pill: noVot ? "无投票节点" : "非硅碳不支持",
+        pill: noVot ? "缺少控制节点" : "非硅碳不支持",
         desc: noVot
-          ? "未检测到 GAUGE_SHUTDOWN_VOLTAGE 投票器，当前平台不支持"
-          : "设备树未检测到硅碳 ddrc_strategy 表，出于电芯安全已禁止启用",
+          ? "当前系统缺少关机电压控制节点，不支持此功能"
+          : "当前机型未检测到硅碳电池欠压表，出于安全已禁止启用",
         diagMain: noVot ? "节点缺失" : "非硅碳不支持",
-        diagSub: noVot ? "缺少 GAUGE_SHUTDOWN_VOLTAGE" : "无 ddrc_strategy 表（安全拒启）"
+        diagSub: noVot ? "缺少关机电压控制节点" : "无硅碳电池欠压表"
       };
     }
-    var origText = uv.origVbat0 > 0 ? ("原厂实时档 " + uv.origVbat0 + "mV") : ("0循环基准 " + uv.freshV0 + "mV");
+    var origText = uv.origVbat0 > 0 ? ("原厂 " + uv.origVbat0 + "mV") : ("出厂基准 " + uv.freshV0 + "mV");
     if (uv.active) {
       var curMv = uv.effShutdown || uv.targetEff || uv.defaultTarget;
       return {
         cls: "green",
         pill: "已生效 " + curMv + "mV",
-        desc: "纯用户态覆写关机门槛（免 .ko · 零写芯片 · 卸载无残留）· " + origText,
+        desc: "已下调软件欠压关机门槛 · " + origText,
         diagMain: "已生效 " + curMv + "mV",
         diagSub: origText + " · 1%省电" + (uv.policyApplied ? "已禁用" : (uv.cfgNoSuperPs ? "待同步" : "原厂"))
       };
@@ -212,7 +191,7 @@
       return {
         cls: "blue",
         pill: "待服务同步",
-        desc: "已配置目标 " + (uv.targetEff || uv.defaultTarget) + "mV，将在服务同步后生效 · " + origText,
+        desc: "已设为 " + (uv.targetEff || uv.defaultTarget) + "mV，将在服务同步后生效 · " + origText,
         diagMain: "待服务同步",
         diagSub: "目标 " + (uv.targetEff || uv.defaultTarget) + "mV · " + origText
       };
@@ -220,7 +199,7 @@
     return {
       cls: "gray",
       pill: "原厂默认" + (uv.origVbat0 > 0 ? (" (" + uv.origVbat0 + "mV)") : ""),
-      desc: "纯用户态下调软件欠压关机门槛（免 .ko · 零写芯片 · 卸载无残留）· 范围 " + uv.minMv + "–" + uv.maxMv + "mV",
+      desc: "下调软件欠压关机门槛 · 范围 " + uv.minMv + "–" + uv.maxMv + "mV",
       diagMain: "未启用 (原厂)",
       diagSub: origText + " · 范围 " + uv.minMv + "–" + uv.maxMv + "mV"
     };
@@ -234,7 +213,7 @@
     if (code === "pps_sp_needs_ladder") {
       base = "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV";
     } else if (code === "uv_target_out_of_range" && uv.minMv > 0 && uv.maxMv > 0) {
-      base = "目标关机电压需在本机 DTBO 安全范围 " + uv.minMv + "–" + uv.maxMv + "mV 内";
+      base = "目标关机电压需在本机安全范围 " + uv.minMv + "–" + uv.maxMv + "mV 内";
     } else if (code === "invalid_temp_bounds") {
       base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
@@ -470,7 +449,7 @@
     if (touchedUv && uvInfo) {
       if (vals.UV_UNLOCK_ENABLE === 1) {
         if (uvInfo.conflict && uvInfo.conflict !== "none") {
-          return "检测到独立解容模块 (" + uvInfo.conflict + ") 已启用，内置 Mode A1 已自动让渡";
+          return "检测到独立解容模块 (" + uvInfo.conflict + ") 已启用，当前功能已自动停用";
         }
         if (!uvInfo.supported) {
           return C.ERR_MAP.uv_unsupported_device;
@@ -721,7 +700,6 @@
     liveProtoName: liveProtoName,
     getPolicy: getPolicy,
     getUvInfo: getUvInfo,
-    uvQuickPresets: uvQuickPresets,
     describeUvStatus: describeUvStatus,
     formatCmdError: formatCmdError,
     parseFullStat: parseFullStat,

@@ -274,7 +274,7 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
   assert.equal(byId.get("uvUnlockSwitch").disabled, true);
   assert.equal(byId.get("uvNoSuperPsSwitch").disabled, true);
   assert.equal(byId.get("inUvTargetMv").disabled, true);
-  assert.equal(byId.get("uvPresetWrap").hidden, true);
+  assert.equal(byId.get("uvBelowThrHint").hidden, true);
   assert.equal(byId.get("uvStatusPill").textContent, "非硅碳不支持");
   assert.equal(byId.get("uvPolicyPill").textContent, "不可用");
 
@@ -314,9 +314,6 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
   assert.equal(byId.get("uvNoSuperPsSwitch").disabled, false);
   assert.equal(byId.get("inUvTargetMv").disabled, false);
   assert.equal(byId.get("inUvTargetMv").value, "2700");
-  assert.equal(byId.get("uvPresetWrap").hidden, false);
-  assert.equal(byId.get("uvPresetRow").children.length, 1); // single DocumentFragment appended
-  assert.equal(byId.get("uvPresetRow").children[0].children.length, 4);
   assert.equal(byId.get("uvBelowThrHint").hidden, false);
   assert.match(byId.get("uvBelowThrHint").textContent, /2800mV/);
   assert.equal(byId.get("uvStatusPill").textContent, "已生效 2700mV");

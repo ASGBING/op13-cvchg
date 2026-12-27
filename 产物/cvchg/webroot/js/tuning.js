@@ -10,7 +10,6 @@
   var $ = U.$;
 
   var pps55wAutoBumpedFrom = null;
-  var lastUvPresetKey = "";
 
   // ---- ColorOS 17 / iOS 风格 24 小时制无限循环 3D 滚轮时间选择器（零依赖）----
   var tpTargetId = "";
@@ -270,42 +269,7 @@
       }
       uvInput.disabled = !uv.supported;
     }
-    renderUvPresets(uv);
     syncUvBelowThrHint(uv);
-  }
-
-  function renderUvPresets(uv) {
-    var wrap = $("uvPresetWrap");
-    var row = $("uvPresetRow");
-    if (!wrap || !row) return;
-    var pts = P.uvQuickPresets(uv);
-    if (!uv.supported || !pts.length) {
-      wrap.hidden = true;
-      lastUvPresetKey = "";
-      return;
-    }
-    wrap.hidden = false;
-    var key = pts.join(",");
-    if (key !== lastUvPresetKey) {
-      lastUvPresetKey = key;
-      var frag = document.createDocumentFragment();
-      for (var i = 0; i < pts.length; i++) {
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "chip-btn";
-        btn.setAttribute("data-uv-mv", String(pts[i]));
-        btn.textContent = pts[i] + "mV";
-        frag.appendChild(btn);
-      }
-      row.replaceChildren(frag);
-    }
-    var curVal = $("inUvTargetMv") ? Math.round(P.num($("inUvTargetMv").value, uv.displayTarget)) : uv.displayTarget;
-    var btns = row.querySelectorAll(".chip-btn[data-uv-mv]");
-    for (var j = 0; j < btns.length; j++) {
-      var on = P.num(btns[j].getAttribute("data-uv-mv"), 0) === curVal;
-      btns[j].classList.toggle("active", on);
-      btns[j].setAttribute("aria-pressed", on ? "true" : "false");
-    }
   }
 
   function syncUvBelowThrHint(uv) {
@@ -319,7 +283,7 @@
     var show = cur > 0 && cur < uv.uvThr;
     hint.hidden = !show;
     if (show) {
-      hint.textContent = "低于本机 DTBO 标称下限 " + uv.uvThr + "mV，请确认电芯耐受能力";
+      hint.textContent = "低于本机建议下限 " + uv.uvThr + "mV，低温或电池老化时可能提前关机";
     }
   }
 
@@ -426,7 +390,6 @@
     state.formBaseline = baseline;
     pps55wAutoBumpedFrom = null;
     syncFsRecoverMax(baseline.WARN_ZONE);
-    renderUvPresets(uv);
     syncUvBelowThrHint(uv);
     setDirty(false);
   }
@@ -461,7 +424,6 @@
       $("inUvTargetMv").value = base._UV_DISPLAY_MV > 0 ? String(base._UV_DISPLAY_MV) : "";
     }
     var uv = P.getUvInfo(state.status);
-    renderUvPresets(uv);
     syncUvBelowThrHint(uv);
     syncFsRecoverMax(base.WARN_ZONE);
     updateCollapsibleBadges();
@@ -762,22 +724,8 @@
       if (!uv.supported) return;
       togglePendingSwitch("uvNoSuperPsSwitch");
     });
-    U.onEl("uvPresetRow", "click", function (e) {
-      var uv = P.getUvInfo(state.status);
-      if (!uv.supported || !$("inUvTargetMv")) return;
-      var btn = e.target && e.target.closest ? e.target.closest(".chip-btn[data-uv-mv]") : null;
-      if (!btn) return;
-      var mv = P.num(btn.getAttribute("data-uv-mv"), 0);
-      if (mv >= uv.minMv && mv <= uv.maxMv) {
-        $("inUvTargetMv").value = String(mv);
-        renderUvPresets(uv);
-        syncUvBelowThrHint(uv);
-        setDirty(isFormDirty());
-      }
-    });
     U.onEl("inUvTargetMv", "input", function () {
       var uv = P.getUvInfo(state.status);
-      renderUvPresets(uv);
       syncUvBelowThrHint(uv);
     });
     U.onEl("cellSeriesGroup", "click", function (e) {

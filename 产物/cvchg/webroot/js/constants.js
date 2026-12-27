@@ -77,11 +77,11 @@
     all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
     use_set_conf: "请通过配置开关修改内核钩子，禁止直接启用内核节点",
     controller_running: "充电中请先停止接管",
-    uv_conflict_module: "检测到独立解容模块 (uvctl / uv2800) 已启用，内置 Mode A1 已自动让渡",
-    uv_unsupported_device: "当前设备不支持硅碳关机电压解容（缺少 ddrc_strategy 表或关机投票器）",
-    uv_target_out_of_range: "目标关机电压超出本机 DTBO 安全范围",
-    uv_low_voltage: "当前电芯电压偏低，提高或关闭解容可能触发 10 秒欠压关机，请先充电后再操作",
-    uv_voltage_unavailable: "暂无法读取当前电芯电压，为防欠压关机已拦截本次操作"
+    uv_conflict_module: "检测到独立解容模块 (uvctl / uv2800) 已启用，当前功能已自动停用",
+    uv_unsupported_device: "当前设备不支持关机电压解容（缺少硅碳电池欠压表或控制节点）",
+    uv_target_out_of_range: "目标关机电压超出本机安全范围",
+    uv_low_voltage: "当前电池电压偏低，提高或关闭解容可能触发欠压关机，请先充电后再操作",
+    uv_voltage_unavailable: "暂无法读取当前电池电压，为防触发欠压关机已拦截本次操作"
   };
 
   var CSV_SERIES_META = [

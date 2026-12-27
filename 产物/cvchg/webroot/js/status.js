@@ -478,8 +478,8 @@
     U.setText("uvUnlockDesc", uvDesc.desc);
     if ($("uvTargetSub")) {
       if (uvInfo.supported) {
-        var origSub = uvInfo.origVbat0 > 0 ? (" · 原厂档 " + uvInfo.origVbat0 + "mV") : "";
-        $("uvTargetSub").textContent = "安全范围 " + uvInfo.minMv + "–" + uvInfo.maxMv + "mV · 标称下限 " + uvInfo.uvThr + "mV" + origSub;
+        var origSub = uvInfo.origVbat0 > 0 ? (" · 原厂 " + uvInfo.origVbat0 + "mV") : "";
+        $("uvTargetSub").textContent = "安全范围 " + uvInfo.minMv + "–" + uvInfo.maxMv + "mV · 建议下限 " + uvInfo.uvThr + "mV" + origSub;
       } else {
         $("uvTargetSub").textContent = uvInfo.conflict !== "none"
           ? ("已由独立模块 " + uvInfo.conflict + " 接管")
