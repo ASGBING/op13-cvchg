@@ -9,6 +9,7 @@
 #     ./src/build.sh --pack            # 编译 cvchg.ko（并校验 bin/cvchg）后打包 zip
 #     ./src/build.sh --all --pack      # 全量编译（Rust + ko）+ 全部门禁 + 打包 zip
 #     ./src/build.sh --pack-only       # 仅校验产物门禁（bin/cvchg + ko + 脚本/JS）后打包
+#     ./src/build.sh --webui-check     # 仅校验 WebUI 模块结构、纯函数门禁与 JS 单测
 #     ./src/build.sh --release-check   # 仅校验发版前门禁（版本/ABI/versionCode/release-notes）
 #     ./src/build.sh mymod.c [--pack]  # 编译同目录其它内核模块 .c（输出 产物/<mod>.ko）
 #
@@ -61,6 +62,7 @@ DO_BUILD_KO=1
 DO_BUILD_RUST=0
 DO_PACK=0
 DO_RELEASE_CHECK=0
+DO_WEBUI_CHECK=0
 SRC_FILE=""
 EXPLICIT_RUST_ONLY=0
 
@@ -69,6 +71,7 @@ for arg in "$@"; do
         --pack) DO_PACK=1 ;;
         --pack-only) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=1 ;;
         --release-check) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=0; DO_RELEASE_CHECK=1 ;;
+        --webui-check) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=0; DO_WEBUI_CHECK=1 ;;
         --rust) DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=1 ;;
         --ko) DO_BUILD_KO=1; EXPLICIT_RUST_ONLY=0 ;;
         --all) DO_BUILD_KO=1; DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=0 ;;
@@ -349,6 +352,76 @@ verify_rust_arch_invariants() {
     echo "-- 架构不变量门禁 OK (纯决策模块 0 I/O, 生产代码 0 allow(too_many_arguments/dead_code)) --"
 }
 
+verify_webui_invariants() {
+    local webroot="$MODPKG/webroot"
+    local js_dir="$webroot/js"
+    local index_html="$webroot/index.html"
+    local fail=0
+
+    [ -f "$index_html" ] || { echo "WebUI 门禁失败: 缺少 $index_html" >&2; exit 1; }
+    [ -d "$js_dir" ] || { echo "WebUI 门禁失败: 缺少 $js_dir" >&2; exit 1; }
+    if [ -e "$webroot/app.js" ]; then
+        echo "WebUI 门禁失败: 检测到遗留单体 $webroot/app.js，请保持 js/*.js 模块化结构" >&2
+        exit 1
+    fi
+
+    # 1. 纯逻辑模块不变量：constants.js / parsers.js 严禁 DOM / ksu / storage 依赖
+    local pure_js f hits
+    for pure_js in "$js_dir/constants.js" "$js_dir/parsers.js"; do
+        [ -f "$pure_js" ] || { echo "WebUI 门禁失败: 缺少纯模块 $pure_js" >&2; exit 1; }
+        hits="$(sed 's|//.*||' "$pure_js" | grep -nE '\b(document|localStorage|sessionStorage|navigator)\b|\bwindow\.ksu\b' || true)"
+        if [ -n "$hits" ]; then
+            echo "WebUI 门禁失败: 纯模块 $(basename "$pure_js") 禁止 DOM / Bridge / Storage 依赖:" >&2
+            printf '%s\n' "$hits" >&2
+            fail=1
+        fi
+    done
+
+    # 2. index.html 脚本引用与磁盘 js/*.js 1-to-1 对齐，且 ?v=N 缓存版本号统一
+    local html_refs html_files disk_files versions ver_count
+    html_refs="$(grep -oE 'src="js/[a-z0-9_-]+\.js\?v=[0-9]+"' "$index_html" || true)"
+    if [ -z "$html_refs" ]; then
+        echo "WebUI 门禁失败: index.html 未引用 js/*.js?v=N 模块" >&2
+        exit 1
+    fi
+    versions="$(printf '%s\n' "$html_refs" | sed -E 's/.*\?v=([0-9]+)"/\1/' | sort -u)"
+    ver_count="$(printf '%s\n' "$versions" | wc -l | tr -d '[:space:]')"
+    if [ "$ver_count" != "1" ]; then
+        echo "WebUI 门禁失败: index.html 中 js/*.js 缓存版本号不一致: $(printf '%s ' $versions)" >&2
+        fail=1
+    fi
+    html_files="$(printf '%s\n' "$html_refs" | sed -E 's/src="js\/([^?]+)\?v=[0-9]+"/\1/' | sort)"
+    disk_files="$(find "$js_dir" -maxdepth 1 -type f -name '*.js' -printf '%f\n' | sort)"
+    if [ "$html_files" != "$disk_files" ]; then
+        echo "WebUI 门禁失败: index.html 脚本引用与 webroot/js/*.js 不一致" >&2
+        diff -u <(printf '%s\n' "$html_files") <(printf '%s\n' "$disk_files") >&2 || true
+        fail=1
+    fi
+
+    # 3. 语法校验与零依赖 node --test 单测
+    if command -v node >/dev/null 2>&1; then
+        for f in "$js_dir"/*.js; do
+            [ -f "$f" ] || continue
+            node -c "$f"
+        done
+        if [ -d "$REPO_ROOT/src/webui_tests" ]; then
+            node --test "$REPO_ROOT"/src/webui_tests/*.test.js
+        fi
+    else
+        echo "[WARN] 宿主机未安装 node，跳过 WebUI JS 语法与单测校验" >&2
+    fi
+
+    if [ "$fail" -ne 0 ]; then
+        exit 1
+    fi
+    echo "-- WebUI 模块与纯函数门禁 OK (v=${versions}, $(printf '%s\n' "$disk_files" | wc -l | tr -d '[:space:]') 个 js/* 模块) --"
+}
+
+if [ "$DO_WEBUI_CHECK" = "1" ]; then
+    verify_webui_invariants
+    exit 0
+fi
+
 build_rust_bin() {
     command -v cargo >/dev/null 2>&1 || {
         echo "错误: 未找到 cargo，请先安装 Rust 工具链" >&2
@@ -356,6 +429,7 @@ build_rust_bin() {
     }
     verify_version_consistency
     verify_rust_arch_invariants
+    verify_webui_invariants
     echo "== 构建与测试 Rust 统一主控 (cvchg) =="
     cd "$REPO_ROOT"
     cargo test --locked
@@ -503,9 +577,7 @@ if [ "$DO_PACK" = "1" ]; then
         echo "门禁缺失: $UPD_SCRIPT 缺失或不含 #MAGISK，拒绝打包" >&2
         exit 1
     }
-    if [ -f "$MODPKG/webroot/app.js" ] && command -v node >/dev/null 2>&1; then
-        node -c "$MODPKG/webroot/app.js"
-    fi
+    verify_webui_invariants
     VER="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
     [ -n "$VER" ] || { echo "错误: 无法从 module.prop 解析 version" >&2; exit 1; }
     [ -n "${ZIP_NAME:-}" ] || ZIP_NAME="cvchg-${VER}.zip"
