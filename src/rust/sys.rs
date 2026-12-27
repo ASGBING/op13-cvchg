@@ -1864,19 +1864,20 @@ pub fn read_real_fcc(env: &SysEnv, fallback_batt_fcc: Option<i64>) -> (Option<i6
 
     let item_id = env.oplus_mms_gauge_dir.join("item_id");
     let data = env.oplus_mms_gauge_dir.join("data");
-    if item_id.exists() && data.exists() {
-        let _lock = DirLock::acquire(env.fcc_lock_dir(), 15);
-        let orig = read_trimmed(&item_id);
-        if fs::write(&item_id, "7\n").is_ok() {
-            let raw = read_trimmed(&data).and_then(|s| parse_i64_strict(&s));
-            if let Some(ref o) = orig {
-                if o != "7" && !o.is_empty() {
-                    let _ = fs::write(&item_id, format!("{}\n", o));
+    if !env.dry_run && item_id.exists() && data.exists() {
+        if let Some(_lock) = DirLock::acquire(env.fcc_lock_dir(), 15) {
+            let orig = read_trimmed(&item_id);
+            if fs::write(&item_id, "7\n").is_ok() {
+                let raw = read_trimmed(&data).and_then(|s| parse_i64_strict(&s));
+                if let Some(ref o) = orig {
+                    if o != "7" && !o.is_empty() {
+                        let _ = fs::write(&item_id, format!("{}\n", o));
+                    }
                 }
-            }
-            if let Some(v) = raw.filter(|&v| v > 500) {
-                let _ = write_atomic(&cache, &format!("{} mms {}\n", v, now), 0o644, false);
-                return (Some(v), "mms");
+                if let Some(v) = raw.filter(|&v| v > 500) {
+                    let _ = write_atomic(&cache, &format!("{} mms {}\n", v, now), 0o644, false);
+                    return (Some(v), "mms");
+                }
             }
         }
     }

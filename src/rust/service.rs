@@ -1407,6 +1407,7 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_dir_all(logs.join(".service.lock"));
     let _ = fs::remove_dir_all(logs.join(".conf.lock"));
     let _ = fs::remove_dir_all(logs.join(".uv.lock"));
+    let _ = fs::remove_dir_all(logs.join(".fcc.lock"));
     let _ = fs::remove_file(logs.join(".thermal"));
     let _ = fs::remove_file(logs.join(".state"));
     let _ = fs::remove_file(logs.join(".shell_inject"));
@@ -1419,6 +1420,7 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_file(logs.join(".ufcs_pr"));
     let _ = fs::remove_file(logs.join(".dt_chg_fv"));
     let _ = fs::remove_file(logs.join(".dt_ddrc"));
+    let _ = fs::remove_file(logs.join(".fcc_cache"));
     let _ = fs::remove_file(env.session_adv_file());
     let _ = fs::remove_file(env.ko_last_err_file());
     if include_ko_guard {

@@ -295,12 +295,14 @@ fn eval_live_ddrc_with_spec(env: &SysEnv, spec: &dt::DtDdrcSpec) -> Option<dt::D
 
 /// Collect a coherent single-pass observation snapshot for `decide_uv_hw`.
 /// Skips DT DDRC fallback entirely when `cap` is not `Ready` (zero DT scans on unsupported/conflict devices).
+/// Pass `pre_ddrc_vbat0: Some(...)` when the caller already evaluated DDRC in the same tick to uphold single-read.
 pub fn read_uv_obs(
     env: &SysEnv,
     cap: UvCapState,
     cell_series: CellSeries,
     policy_state: &UvPolicyState,
     cached_blog_vbat: Option<i64>,
+    pre_ddrc_vbat0: Option<Option<CellMv>>,
 ) -> UvObs {
     let gauge_shutdown = read_shutdown_votable(env);
     let target_dir = env.vot_dir.join(VOT_TARGET_SHUTDOWN);
@@ -314,7 +316,10 @@ pub fn read_uv_obs(
         .map(CellMv);
     // O(1) cached-dir fallback only when device is Ready and vendor status voters are absent.
     let orig_vbat0_dt = if cap.is_ready() && gauge_shutdown.vendor_shutdown_mv().is_none() {
-        eval_live_ddrc_cached_dir(env, None, None, None).map(|ev| ev.vbat0_mv)
+        match pre_ddrc_vbat0 {
+            Some(v) => v,
+            None => eval_live_ddrc_cached_dir(env, None, None, None).map(|ev| ev.vbat0_mv),
+        }
     } else {
         None
     };
@@ -637,7 +642,7 @@ pub fn reconcile_from_conf_unlocked(
 ) -> Result<UvApplyOutcome, UvApplyError> {
     let cap = resolve_uv_cap(env, None, None);
     let mut state = load_policy_state(env);
-    let obs = read_uv_obs(env, cap, req.cell_series, &state, None);
+    let obs = read_uv_obs(env, cap, req.cell_series, &state, None, None);
     let desired = policy::decide_uv_hw(cap, req.cfg, &obs, req.allow_low_volt)?;
     let policy_warn =
         reconcile_desired(env, desired, &mut state, req.policy_wait_secs, req.stop_flag)?;
@@ -752,13 +757,20 @@ pub struct UvStatusCtx<'a> {
 pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
     let cap = resolve_uv_cap(env, Some(ctx.pre_uv_policy), ctx.proc_modules);
     let state = load_policy_state(env);
-    let obs = read_uv_obs(env, cap, ctx.cell_series, &state, ctx.blog_vbat_mv);
     let pol = cap.policy();
     let ddrc_eval = if pol.is_some() || ctx.pre_uv_policy.is_some() {
         eval_live_ddrc_cached_dir(env, ctx.deep_dischg_counts, ctx.batt_cycle, ctx.batt_temp_01c)
     } else {
         None
     };
+    let obs = read_uv_obs(
+        env,
+        cap,
+        ctx.cell_series,
+        &state,
+        ctx.blog_vbat_mv,
+        Some(ddrc_eval.as_ref().map(|ev| ev.vbat0_mv)),
+    );
 
     let supported = u8::from(cap.is_ready());
     let active = u8::from(cap.is_ready() && obs.gauge_shutdown.force_active);
@@ -831,7 +843,7 @@ pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
 pub fn emit_recon_section(env: &SysEnv, cell_series: CellSeries) -> String {
     let cap = resolve_uv_cap(env, None, None);
     let state = load_policy_state(env);
-    let obs = read_uv_obs(env, cap, cell_series, &state, None);
+    let obs = read_uv_obs(env, cap, cell_series, &state, None, None);
     let btype = read_trimmed(&env.batt_dir.join("battery_type")).unwrap_or_else(|| "NA".into());
 
     let mut out = String::with_capacity(512);

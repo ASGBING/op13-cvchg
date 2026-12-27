@@ -44,6 +44,7 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
                "$MODPATH/logs/.service.lock" \
                "$MODPATH/logs/.conf.lock" \
                "$MODPATH/logs/.uv.lock" \
+               "$MODPATH/logs/.fcc.lock" \
                "$MODPATH/logs"/.*.lock.stale.* 2>/dev/null
         rm -f "$MODPATH/logs/.ht_hold" \
               "$MODPATH/logs/.thermal" \
@@ -58,6 +59,7 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
               "$MODPATH/logs/.ufcs_pr" \
               "$MODPATH/logs/.dt_chg_fv" \
               "$MODPATH/logs/.dt_ddrc" \
+              "$MODPATH/logs/.fcc_cache" \
               "$MODPATH/logs/.ko_insmod_pending" \
               "$MODPATH/logs"/.*.tmp.* 2>/dev/null
     fi

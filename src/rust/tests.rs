@@ -11293,6 +11293,11 @@ fn install_op13_ddrc_fixture(env: &SysEnv) {
     )
     .unwrap();
     fs::write(
+        ddrc.join("strategy_ratio_range_mid/strategy_temp_warm"),
+        uv_be_rows(&[(0, 3000, 3060, 0), (100, 3100, 3150, 1), (300, 3200, 3250, 2)]),
+    )
+    .unwrap();
+    fs::write(
         ddrc.join("strategy_ratio_range_mid/strategy_temp_cold"),
         uv_be_rows(&[(0, 2800, 3000, 0), (300, 2950, 3050, 1)]),
     )
@@ -12262,6 +12267,19 @@ fn test_real_fcc_and_overview_battery_metrics_in_status() {
     assert!(st.contains("DEEP_DISCHG_COUNTS=1758\n"), "{}", st);
     assert!(st.contains("UV_ORIG_VBAT0_MV=3200\n"), "{}", st);
     assert!(st.contains("UV_ORIG_VBAT1_MV=3250\n"), "{}", st);
+
+    // DRY_RUN=1 must NOT write oplus_mms/gauge/item_id; falls back to display FCC.
+    let _ = fs::remove_file(env.fcc_cache_file());
+    fs::write(env.oplus_mms_gauge_dir.join("item_id"), "3\n").unwrap();
+    let mut dry_env = env.clone();
+    dry_env.dry_run = true;
+    let (dry_fcc, dry_src) = read_real_fcc(&dry_env, Some(5900));
+    assert_eq!(dry_fcc, Some(5900));
+    assert_eq!(dry_src, "display");
+    assert_eq!(
+        crate::sys::read_trimmed(&env.oplus_mms_gauge_dir.join("item_id")).as_deref(),
+        Some("3")
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
