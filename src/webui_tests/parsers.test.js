@@ -184,3 +184,178 @@ test("adv formatting, HHMM helpers, CSV filtering, and protocol labels work clea
   assert.equal(list.visible[0].name, "cvchg-run-2.csv");
   assert.equal(C.PROTO_MAP["15"], "UFCS");
 });
+
+test("Mode A1 getUvInfo, uvQuickPresets, and describeUvStatus cover unsupported, conflict, and active states", () => {
+  // Unsupported (no ddrc_strategy table)
+  const noDdrc = P.describeUvStatus({ UV_SUPPORTED: "0", UV_UNSUPPORTED_REASON: "no_ddrc_table" });
+  assert.equal(noDdrc.cls, "gray");
+  assert.equal(noDdrc.pill, "非硅碳不支持");
+  assert.equal(noDdrc.diagMain, "非硅碳不支持");
+
+  // Unsupported (missing GAUGE_SHUTDOWN_VOLTAGE)
+  const noVot = P.describeUvStatus({ UV_SUPPORTED: "0", UV_UNSUPPORTED_REASON: "no_votable" });
+  assert.equal(noVot.pill, "无投票节点");
+  assert.equal(noVot.diagMain, "节点缺失");
+
+  // Conflict overrides UV_SUPPORTED=1 and UV_ACTIVE=1 (fail-closed)
+  const conflictStatus = { UV_SUPPORTED: "1", UV_CONFLICT: "uvctl", UV_ACTIVE: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100" };
+  const conflictInfo = P.getUvInfo(conflictStatus);
+  assert.equal(conflictInfo.supported, false);
+  assert.equal(conflictInfo.active, false);
+  assert.equal(conflictInfo.conflict, "uvctl");
+  assert.deepEqual(P.uvQuickPresets(conflictInfo), []);
+  const conflictDesc = P.describeUvStatus(conflictStatus);
+  assert.equal(conflictDesc.cls, "amber");
+  assert.match(conflictDesc.pill, /uvctl/);
+  assert.match(conflictDesc.diagMain, /uvctl/);
+
+  // Supported inactive with origVbat0=0 falls back to freshV0
+  const inactiveInfo = P.getUvInfo({
+    UV_SUPPORTED: "1",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150",
+    UV_UV_THR_MV: "2800",
+    UV_FRESH_V0_MV: "3000",
+    UV_DEFAULT_TARGET_MV: "2800",
+    UV_ORIG_VBAT0_MV: "0",
+    UV_ACTIVE: "0",
+    CFG_UV_UNLOCK_ENABLE: "0",
+    CFG_UV_TARGET_MV: "0",
+    CFG_UV_NO_SUPER_PS: "1"
+  });
+  assert.equal(inactiveInfo.supported, true);
+  assert.equal(inactiveInfo.displayTarget, 2800);
+  assert.deepEqual(P.uvQuickPresets(inactiveInfo), [2500, 2800, 3000, 3150]);
+  const inactiveDesc = P.describeUvStatus({
+    UV_SUPPORTED: "1",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150",
+    UV_FRESH_V0_MV: "3000",
+    UV_ORIG_VBAT0_MV: "0"
+  });
+  assert.equal(inactiveDesc.cls, "gray");
+  assert.equal(inactiveDesc.pill, "原厂默认");
+
+  // Supported pending sync
+  const pendingDesc = P.describeUvStatus({
+    UV_SUPPORTED: "1",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150",
+    UV_DEFAULT_TARGET_MV: "2800",
+    UV_TARGET_EFF_MV: "2700",
+    UV_ORIG_VBAT0_MV: "3020",
+    UV_ACTIVE: "0",
+    CFG_UV_UNLOCK_ENABLE: "1"
+  });
+  assert.equal(pendingDesc.cls, "blue");
+  assert.equal(pendingDesc.pill, "待服务同步");
+  assert.match(pendingDesc.diagSub, /2700mV/);
+
+  // Supported active (with and without policy applied)
+  const activeDesc = P.describeUvStatus({
+    UV_SUPPORTED: "1",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150",
+    UV_EFF_SHUTDOWN_MV: "2700",
+    UV_ORIG_VBAT0_MV: "3020",
+    UV_ACTIVE: "1",
+    UV_POLICY_APPLIED: "1",
+    CFG_UV_UNLOCK_ENABLE: "1",
+    CFG_UV_NO_SUPER_PS: "1"
+  });
+  assert.equal(activeDesc.cls, "green");
+  assert.equal(activeDesc.pill, "已生效 2700mV");
+  assert.match(activeDesc.diagSub, /已禁用/);
+
+  const activePendingPol = P.describeUvStatus({
+    UV_SUPPORTED: "1",
+    UV_EFF_SHUTDOWN_MV: "2700",
+    UV_ACTIVE: "1",
+    UV_POLICY_APPLIED: "0",
+    CFG_UV_NO_SUPER_PS: "1"
+  });
+  assert.match(activePendingPol.diagSub, /待同步/);
+
+  const activeStockPol = P.describeUvStatus({
+    UV_SUPPORTED: "1",
+    UV_EFF_SHUTDOWN_MV: "2700",
+    UV_ACTIVE: "1",
+    UV_POLICY_APPLIED: "0",
+    CFG_UV_NO_SUPER_PS: "0"
+  });
+  assert.match(activeStockPol.diagSub, /原厂$/);
+
+  // Preset boundary: min === max yields single point
+  assert.deepEqual(P.uvQuickPresets({ supported: true, minMv: 2800, maxMv: 2800, uvThr: 2800, freshV0: 2800 }), [2800]);
+  assert.deepEqual(P.uvQuickPresets({ supported: false, minMv: 2500, maxMv: 3100 }), []);
+});
+
+test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect migration and safety bounds", () => {
+  const pol = P.getPolicy({ POLICY_PPS_VALIDATE_MAX_MV: "4490", POLICY_ENGAGE_MAX_TEMP: "495" });
+  const baseVals = {
+    UFCS_ENABLE: 1,
+    VOOC_ENABLE: 1,
+    PPS_ENABLE: 1,
+    NIGHT_THERMAL_ENABLE: 0,
+    NIGHT_THERMAL_START: 2300,
+    NIGHT_THERMAL_END: 700,
+    ENGAGE_MAX_TEMP: 495,
+    ENGAGE_RESUME_TEMP: 475,
+    WARN_ZONE: 4500,
+    STOP_ZONE: 4530,
+    SETPOINT: 4560,
+    VOLT_MAX: 4565,
+    FV_TARGET: 4560,
+    HARD_RED: 4570,
+    FAILSAFE: 4575,
+    FAILSAFE_RECOVER_MV: 4200,
+    LADDER_HOOK_ENABLE: 1,
+    PPS_SETPOINT: 4550,
+    UV_UNLOCK_ENABLE: 1,
+    UV_TARGET_MV: 2700,
+    UV_NO_SUPER_PS: 1
+  };
+  const unsupportedUv = P.getUvInfo({ UV_SUPPORTED: "0", UV_UNSUPPORTED_REASON: "no_ddrc_table" });
+  const conflictUv = P.getUvInfo({ UV_SUPPORTED: "1", UV_CONFLICT: "uv2800" });
+  const readyUv = P.getUvInfo({ UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100" });
+
+  // Migrated UV_UNLOCK_ENABLE=1 on unsupported device must NOT block saving unrelated keys
+  assert.equal(P.validateConfBeforeSave(baseVals, pol, { touchedUv: false, uvInfo: unsupportedUv }), null);
+  assert.equal(
+    P.validateConfBeforeSave(baseVals, pol, { touchedUv: true, uvInfo: unsupportedUv }),
+    C.ERR_MAP.uv_unsupported_device
+  );
+  assert.match(
+    P.validateConfBeforeSave(baseVals, pol, { touchedUv: true, uvInfo: conflictUv }),
+    /uv2800/
+  );
+  assert.match(
+    P.validateConfBeforeSave({ ...baseVals, UV_TARGET_MV: 2450 }, pol, { touchedUv: true, uvInfo: readyUv }),
+    /2500–3100mV/
+  );
+  assert.equal(
+    P.validateConfBeforeSave({ ...baseVals, UV_TARGET_MV: 2700 }, pol, { touchedUv: true, uvInfo: readyUv }),
+    null
+  );
+
+  // All 5 uv_* error codes map cleanly
+  assert.equal(P.formatCmdError({ code: 1 }, { CODE: "uv_conflict_module" }, "fallback", {}), C.ERR_MAP.uv_conflict_module);
+  assert.equal(P.formatCmdError({ code: 1 }, { CODE: "uv_unsupported_device" }, "fallback", {}), C.ERR_MAP.uv_unsupported_device);
+  assert.equal(P.formatCmdError({ code: 1 }, { CODE: "uv_low_voltage" }, "fallback", {}), C.ERR_MAP.uv_low_voltage);
+  assert.equal(P.formatCmdError({ code: 1 }, { CODE: "uv_voltage_unavailable" }, "fallback", {}), C.ERR_MAP.uv_voltage_unavailable);
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", { UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100" }),
+    "目标关机电压需在本机 DTBO 安全范围 2500–3100mV 内"
+  );
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", {}),
+    C.ERR_MAP.uv_target_out_of_range
+  );
+
+  // tuningCfgSig reacts to UV capability/range/target updates
+  const sigBase = P.tuningCfgSig({ UV_SUPPORTED: "0", UV_MIN_MV: "0", UV_MAX_MV: "0", CFG_UV_TARGET_MV: "0" });
+  const sigReady = P.tuningCfgSig({ UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100", CFG_UV_TARGET_MV: "0" });
+  const sigTarget = P.tuningCfgSig({ UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100", CFG_UV_TARGET_MV: "2700" });
+  assert.notEqual(sigBase, sigReady);
+  assert.notEqual(sigReady, sigTarget);
+});

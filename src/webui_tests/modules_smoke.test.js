@@ -263,6 +263,68 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
   });
   assert.match(byId.get("timerResetDesc").textContent, /UFCS \/ AP-SVOOC.*本机均支持/);
 
+  // Functional smoke: Mode A1 card states (unsupported -> conflict -> active + dirty tracking)
+  win.CVCHG.status.renderStatus({
+    RESULT: "ok",
+    MOD_VERSION: "v2.4.4-beta.2",
+    UV_SUPPORTED: "0",
+    UV_UNSUPPORTED_REASON: "no_ddrc_table",
+    UV_CONFLICT: "none"
+  });
+  assert.equal(byId.get("uvUnlockSwitch").disabled, true);
+  assert.equal(byId.get("uvNoSuperPsSwitch").disabled, true);
+  assert.equal(byId.get("inUvTargetMv").disabled, true);
+  assert.equal(byId.get("uvPresetWrap").hidden, true);
+  assert.equal(byId.get("uvStatusPill").textContent, "非硅碳不支持");
+  assert.equal(byId.get("uvPolicyPill").textContent, "不可用");
+
+  win.CVCHG.status.renderStatus({
+    RESULT: "ok",
+    MOD_VERSION: "v2.4.4-beta.2",
+    UV_SUPPORTED: "1",
+    UV_CONFLICT: "uvctl",
+    UV_ACTIVE: "1",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150"
+  });
+  assert.equal(byId.get("uvUnlockSwitch").disabled, true);
+  assert.equal(byId.get("inUvTargetMv").disabled, true);
+  assert.match(byId.get("uvStatusPill").textContent, /uvctl/);
+  assert.match(byId.get("uvTargetSub").textContent, /uvctl/);
+
+  win.CVCHG.status.renderStatus({
+    RESULT: "ok",
+    MOD_VERSION: "v2.4.4-beta.2",
+    UV_SUPPORTED: "1",
+    UV_CONFLICT: "none",
+    UV_MIN_MV: "2500",
+    UV_MAX_MV: "3150",
+    UV_UV_THR_MV: "2800",
+    UV_FRESH_V0_MV: "3000",
+    UV_DEFAULT_TARGET_MV: "2800",
+    UV_ACTIVE: "1",
+    UV_EFF_SHUTDOWN_MV: "2700",
+    UV_ORIG_VBAT0_MV: "3020",
+    UV_POLICY_APPLIED: "1",
+    CFG_UV_UNLOCK_ENABLE: "1",
+    CFG_UV_TARGET_MV: "2700",
+    CFG_UV_NO_SUPER_PS: "1"
+  });
+  assert.equal(byId.get("uvUnlockSwitch").disabled, false);
+  assert.equal(byId.get("uvNoSuperPsSwitch").disabled, false);
+  assert.equal(byId.get("inUvTargetMv").disabled, false);
+  assert.equal(byId.get("inUvTargetMv").value, "2700");
+  assert.equal(byId.get("uvPresetWrap").hidden, false);
+  assert.equal(byId.get("uvPresetRow").children.length, 1); // single DocumentFragment appended
+  assert.equal(byId.get("uvPresetRow").children[0].children.length, 4);
+  assert.equal(byId.get("uvBelowThrHint").hidden, false);
+  assert.match(byId.get("uvBelowThrHint").textContent, /2800mV/);
+  assert.equal(byId.get("uvStatusPill").textContent, "已生效 2700mV");
+  assert.equal(byId.get("uvPolicyPill").textContent, "已禁用 1% 省电");
+  assert.equal(win.CVCHG.tuning.isFormDirty(), false);
+  byId.get("inUvTargetMv").value = "2800";
+  assert.equal(win.CVCHG.tuning.isFormDirty(), true);
+
   // Functional smoke: CSV chart & log filter rendering
   const pts = win.CVCHG.parsers.parseCsvPoints([
     "1700000001.0,86,4400,5000,380,10000,14,9100,adsp_assist ceil=9100",
