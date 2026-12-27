@@ -1307,6 +1307,14 @@
                     : "控制 SVOOC 协议开关")))
     );
     setText("ppsDesc", ppsDisCap ? "控制 PPS 协议开关（默认接管恒压与闭环温控）" : "当前设备缺少 PPS_DISABLE 节点，由原厂托管");
+    setText(
+      "timerResetDesc",
+      apVphyCap
+        ? "UFCS / AP-SVOOC 降档按需复位（本机均支持）· 含 180min 兜底"
+        : (adspAssistCap
+            ? "仅 UFCS 生效（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底"
+            : "仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底")
+    );
 
     var wiredOnline = d.WIRED_ONLINE === "1";
     var replugMask = num(d.PROTO_REPLUG_MASK, 0);

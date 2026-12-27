@@ -455,7 +455,7 @@
           <div class="switch-row">
             <div class="switch-text">
               <div class="switch-title">Timer Reset 伪插拔</div>
-              <div class="switch-desc">UFCS / SVOOC 降档按需复位 · 含 180min 兜底</div>
+              <div class="switch-desc" id="timerResetDesc">仅支持 UFCS 与 AP-SVOOC（高通 ADSP 机型 SVOOC 不支持）· 降档按需复位，含 180min 兜底</div>
             </div>
             <button class="coui-switch-btn on" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -912,6 +912,6 @@
   </div>
 
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js?v=107"></script>
+  <script src="app.js?v=108"></script>
 </body>
 </html>
