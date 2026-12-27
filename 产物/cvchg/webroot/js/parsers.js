@@ -682,6 +682,43 @@
     return raw;
   }
 
+  function formatOrigDdrc(d) {
+    var s = d || {};
+    var v0 = num(s.UV_ORIG_VBAT0_MV, 0);
+    var v1 = num(s.UV_ORIG_VBAT1_MV, 0);
+    if (v0 > 0 && v1 > 0) return v0 + " / " + v1 + " mV";
+    var f0 = num(s.UV_FRESH_V0_MV, 0);
+    var f1 = num(s.UV_FRESH_V1_MV, 0);
+    if (f0 > 0 && f1 > 0) return f0 + " / " + f1 + " mV";
+    if (v0 > 0) return v0 + " mV";
+    return "—";
+  }
+
+  function formatBattCapacity(d) {
+    var s = d || {};
+    var realFcc = num(s.BATT_REAL_FCC, 0);
+    var dispFcc = num(s.BATT_FCC, 0);
+    var fcc = realFcc > 0 ? realFcc : dispFcc;
+    var hasFcc = fcc > 0;
+    var rmRaw = s.BATT_RM;
+    var rmNum = Number(rmRaw);
+    var hasRm = rmRaw !== undefined && rmRaw !== "" && isFinite(rmNum) && rmNum >= 0 && (rmNum > 0 || hasFcc);
+    if (!hasRm && !hasFcc) return "—";
+    return (hasRm ? String(Math.round(rmNum)) : "—") + " / " + (hasFcc ? (Math.round(fcc) + " mAh") : "—");
+  }
+
+  function formatBattCycle(d) {
+    var s = d || {};
+    var ccRaw = s.BATT_CYCLE;
+    var ccNum = Number(ccRaw);
+    var hasCc = ccRaw !== undefined && ccRaw !== "" && isFinite(ccNum) && ccNum >= 0;
+    var ddrcRaw = s.DEEP_DISCHG_COUNTS;
+    var ddrcNum = Number(ddrcRaw);
+    var hasDdrc = ddrcRaw !== undefined && ddrcRaw !== "" && isFinite(ddrcNum) && ddrcNum >= 0;
+    if (!hasCc && !hasDdrc) return "—";
+    return (hasCc ? (Math.round(ccNum) + " 次") : "—") + " / " + (hasDdrc ? String(Math.round(ddrcNum)) : "—");
+  }
+
   function isActiveChargePhase(ph) {
     return ph === "engaged" || ph === "cv_only" || ph === "hard_red" ||
       ph === "emerg" || ph === "adsp_assist" || ph === "waiting_hv";
@@ -730,6 +767,9 @@
     niceCeil: niceCeil,
     tempBucketDomain: tempBucketDomain,
     friendlyNote: friendlyNote,
+    formatOrigDdrc: formatOrigDdrc,
+    formatBattCapacity: formatBattCapacity,
+    formatBattCycle: formatBattCycle,
     isActiveChargePhase: isActiveChargePhase
   };
 });

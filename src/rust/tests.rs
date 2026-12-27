@@ -640,6 +640,7 @@ fn make_temp_env(name: &str) -> (PathBuf, SysEnv) {
         proc_modules: base.join("modules"),
         export_dir,
         ps_batt_dir,
+        oplus_mms_gauge_dir: base.join("oplus_mms_gauge"),
         dt_root,
         osrelease_file,
         policy_xml: base.join("policy.xml"),
@@ -2236,8 +2237,11 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "VBUS_MV=10800\n",
         "BATT_RM=3800\n",
         "BATT_FCC=5900\n",
+        "BATT_REAL_FCC=5900\n",
+        "BATT_REAL_FCC_SRC=display\n",
         "BATT_SOH=98\n",
         "BATT_CYCLE=\n",
+        "DEEP_DISCHG_COUNTS=\n",
         "ADAPTER_POWER=100000\n",
         "DYN_CAP=9100\n",
         "DYN_CEILING=\n",
@@ -2302,6 +2306,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "UV_TARGET_EFF_MV=0\n",
         "UV_EFF_SHUTDOWN_MV=0\n",
         "UV_ORIG_VBAT0_MV=0\n",
+        "UV_ORIG_VBAT1_MV=0\n",
         "UV_VBAT_UV_MV=0\n",
         "UV_POLICY_APPLIED=0\n",
         "UV_POLICY_WARN=\n",
@@ -12175,4 +12180,88 @@ fn test_uv_audit_p1_p2_p3_fixes_complete_regression() {
         "path traversal in battery_type must be rejected"
     );
     let _ = fs::remove_dir_all(&base_p3);
+}
+
+#[test]
+fn test_real_fcc_and_overview_battery_metrics_in_status() {
+    use crate::sys::{parse_bs_update_fcc_from_dmesg, read_real_fcc};
+    use crate::webui::cmd_status;
+
+    // 1. Pure dmesg bs_update_data parser picks latest valid fcc > 500
+    let sample_dm = "\
+[  12.345] oplus_chg: bs_update_data soc=80 fcc=5810 rm=4640\n\
+[  45.678] oplus_chg: bs_update_data soc=81 fcc=5920 rm=4790\n\
+[  46.000] oplus_chg: bs_update_data soc=81 fcc=120 rm=0\n";
+    assert_eq!(parse_bs_update_fcc_from_dmesg(sample_dm), Some(5920));
+    assert_eq!(parse_bs_update_fcc_from_dmesg("no fcc here"), None);
+
+    // 2. oplus_mms/gauge/{item_id=7, data} read + item_id restore + 60s cache + display fallback
+    let (base, env) = make_temp_env("real_fcc_overview");
+    fs::create_dir_all(&env.oplus_mms_gauge_dir).unwrap();
+    fs::write(env.oplus_mms_gauge_dir.join("item_id"), "3\n").unwrap();
+    fs::write(env.oplus_mms_gauge_dir.join("data"), "6010\n").unwrap();
+
+    let (v1, s1) = read_real_fcc(&env, Some(5900));
+    assert_eq!((v1, s1), (Some(6010), "mms"));
+    assert_eq!(
+        fs::read_to_string(env.oplus_mms_gauge_dir.join("item_id"))
+            .unwrap()
+            .trim(),
+        "3",
+        "must restore original item_id"
+    );
+
+    // Remove source files -> 60s cache must still serve 6010 (mms)
+    fs::remove_dir_all(&env.oplus_mms_gauge_dir).unwrap();
+    let (v2, s2) = read_real_fcc(&env, Some(5900));
+    assert_eq!((v2, s2), (Some(6010), "mms"));
+
+    // Clear cache -> falls back to display FCC
+    let _ = fs::remove_file(env.fcc_cache_file());
+    let (v3, s3) = read_real_fcc(&env, Some(5880));
+    assert_eq!((v3, s3), (Some(5880), "display"));
+
+    // 3. cmd_status emits BATT_REAL_FCC, BATT_REAL_FCC_SRC, DEEP_DISCHG_COUNTS, UV_ORIG_VBAT1_MV
+    let _ = fs::remove_file(env.fcc_cache_file());
+    fs::create_dir_all(&env.oplus_mms_gauge_dir).unwrap();
+    fs::write(env.oplus_mms_gauge_dir.join("item_id"), "0\n").unwrap();
+    fs::write(env.oplus_mms_gauge_dir.join("data"), "5940\n").unwrap();
+    fs::write(env.common_dir().join("deep_dischg_counts"), "1758\n").unwrap();
+    fs::write(env.common_dir().join("deep_dischg_count_cali"), "0\n").unwrap();
+    fs::write(env.batt_dir.join("battery_cc"), "344\n").unwrap();
+    fs::write(env.ps_batt_dir.join("temp"), "250\n").unwrap();
+    let gauge_dt = env.dt_root.join("soc/oplus,mms_gauge");
+    let ddrc = gauge_dt.join("ddrc_strategy");
+    fs::create_dir_all(ddrc.join("strategy_ratio_range_min")).unwrap();
+    fs::create_dir_all(ddrc.join("strategy_ratio_range_mid")).unwrap();
+    fs::write(gauge_dt.join("deep_spec,uv_thr"), uv_be_u32s(&[2800])).unwrap();
+    fs::write(ddrc.join("oplus,ratio_range"), uv_be_u32s(&[20, 30, 50, 70, 90])).unwrap();
+    fs::write(ddrc.join("oplus,temp_range"), uv_be_i32s(&[-50, 100, 350])).unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_min/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3000, 3060, 0)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_mid/strategy_temp_normal"),
+        uv_be_rows(&[(0, 3200, 3250, 0)]),
+    )
+    .unwrap();
+    fs::write(
+        ddrc.join("strategy_ratio_range_mid/strategy_temp_warm"),
+        uv_be_rows(&[(0, 3200, 3250, 0)]),
+    )
+    .unwrap();
+    fs::create_dir_all(env.vot_dir.join("GAUGE_SHUTDOWN_VOLTAGE")).unwrap();
+    let _ = fs::remove_file(env.dt_ddrc_cache_file());
+
+    let st = cmd_status(&env);
+    assert!(st.contains("BATT_REAL_FCC=5940\n"), "{}", st);
+    assert!(st.contains("BATT_REAL_FCC_SRC=mms\n"), "{}", st);
+    assert!(st.contains("BATT_CYCLE=344\n"), "{}", st);
+    assert!(st.contains("DEEP_DISCHG_COUNTS=1758\n"), "{}", st);
+    assert!(st.contains("UV_ORIG_VBAT0_MV=3200\n"), "{}", st);
+    assert!(st.contains("UV_ORIG_VBAT1_MV=3250\n"), "{}", st);
+
+    let _ = fs::remove_dir_all(&base);
 }

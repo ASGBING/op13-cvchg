@@ -230,7 +230,12 @@ pub fn read_shutdown_votable(env: &SysEnv) -> UvVotableSnap {
     }
 }
 
-fn eval_live_ddrc_cached_dir(env: &SysEnv) -> Option<CellMv> {
+fn eval_live_ddrc_cached_dir(
+    env: &SysEnv,
+    pre_counts: Option<i64>,
+    pre_cc: Option<i64>,
+    pre_temp_01c: Option<i64>,
+) -> Option<dt::DdrcEval> {
     if !env.dt_root.is_dir() {
         return None;
     }
@@ -243,14 +248,17 @@ fn eval_live_ddrc_cached_dir(env: &SysEnv) -> Option<CellMv> {
         return None;
     }
     let common = env.common_dir();
-    let counts = read_trimmed(&common.join("deep_dischg_counts"))
-        .and_then(|s| parse_i64_strict(&s))?;
-    let cc = read_trimmed(&env.batt_dir.join("battery_cc"))
-        .and_then(|s| parse_i64_strict(&s))?;
+    let counts = pre_counts.or_else(|| {
+        read_trimmed(&common.join("deep_dischg_counts")).and_then(|s| parse_i64_strict(&s))
+    })?;
+    let cc = pre_cc.or_else(|| {
+        read_trimmed(&env.batt_dir.join("battery_cc")).and_then(|s| parse_i64_strict(&s))
+    })?;
     let cali = read_trimmed(&common.join("deep_dischg_count_cali"))
         .and_then(|s| parse_i64_strict(&s))
         .unwrap_or(0);
-    let temp_01c = read_trimmed(&env.ps_batt_dir.join("temp")).and_then(|s| parse_i64_strict(&s));
+    let temp_01c = pre_temp_01c
+        .or_else(|| read_trimmed(&env.ps_batt_dir.join("temp")).and_then(|s| parse_i64_strict(&s)));
     dt::eval_ddrc_dir_fast(
         &ddrc_dir,
         dt::DdrcEvalInput {
@@ -261,7 +269,6 @@ fn eval_live_ddrc_cached_dir(env: &SysEnv) -> Option<CellMv> {
         },
     )
     .ok()
-    .map(|ev| ev.vbat0_mv)
 }
 
 fn eval_live_ddrc_with_spec(env: &SysEnv, spec: &dt::DtDdrcSpec) -> Option<dt::DdrcEval> {
@@ -307,7 +314,7 @@ pub fn read_uv_obs(
         .map(CellMv);
     // O(1) cached-dir fallback only when device is Ready and vendor status voters are absent.
     let orig_vbat0_dt = if cap.is_ready() && gauge_shutdown.vendor_shutdown_mv().is_none() {
-        eval_live_ddrc_cached_dir(env)
+        eval_live_ddrc_cached_dir(env, None, None, None).map(|ev| ev.vbat0_mv)
     } else {
         None
     };
@@ -736,6 +743,9 @@ pub struct UvStatusCtx<'a> {
     pub pre_uv_policy: Option<UvPolicy>,
     pub proc_modules: Option<&'a str>,
     pub blog_vbat_mv: Option<i64>,
+    pub batt_temp_01c: Option<i64>,
+    pub batt_cycle: Option<i64>,
+    pub deep_dischg_counts: Option<i64>,
 }
 
 /// Emit Mode A1 status keys for `webui status` (strictly `KEY=VALUE` protocol).
@@ -744,6 +754,11 @@ pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
     let state = load_policy_state(env);
     let obs = read_uv_obs(env, cap, ctx.cell_series, &state, ctx.blog_vbat_mv);
     let pol = cap.policy();
+    let ddrc_eval = if pol.is_some() || ctx.pre_uv_policy.is_some() {
+        eval_live_ddrc_cached_dir(env, ctx.deep_dischg_counts, ctx.batt_cycle, ctx.batt_temp_01c)
+    } else {
+        None
+    };
 
     let supported = u8::from(cap.is_ready());
     let active = u8::from(cap.is_ready() && obs.gauge_shutdown.force_active);
@@ -760,13 +775,15 @@ pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
             .or_else(|| obs.vbat_uv.map(|v| v.0))
             .unwrap_or(0)
     };
-    let orig_v0 = obs
-        .gauge_shutdown
-        .vendor_shutdown_mv()
+    let orig_v0 = ddrc_eval
+        .as_ref()
+        .map(|ev| ev.vbat0_mv)
+        .or_else(|| obs.gauge_shutdown.vendor_shutdown_mv())
         .or(obs.orig_vbat0_dt)
         .or_else(|| pol.map(|p| p.fresh_vbat0))
         .map(|v| v.0)
         .unwrap_or(0);
+    let orig_v1 = ddrc_eval.as_ref().map(|ev| ev.vbat1_mv.0).unwrap_or(0);
 
     let mut out = String::with_capacity(512);
     out.push_str(&format!("UV_SUPPORTED={}\n", supported));
@@ -800,6 +817,7 @@ pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
     out.push_str(&format!("UV_TARGET_EFF_MV={}\n", target_eff));
     out.push_str(&format!("UV_EFF_SHUTDOWN_MV={}\n", eff_sd));
     out.push_str(&format!("UV_ORIG_VBAT0_MV={}\n", orig_v0));
+    out.push_str(&format!("UV_ORIG_VBAT1_MV={}\n", orig_v1));
     out.push_str(&format!(
         "UV_VBAT_UV_MV={}\n",
         obs.vbat_uv.map(|v| v.0).unwrap_or(0)

@@ -353,3 +353,20 @@ test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect m
   assert.notEqual(sigBase, sigReady);
   assert.notEqual(sigReady, sigTarget);
 });
+
+test("overview battery formatters (formatOrigDdrc, formatBattCapacity, formatBattCycle)", () => {
+  assert.equal(P.formatOrigDdrc({ UV_ORIG_VBAT0_MV: "3200", UV_ORIG_VBAT1_MV: "3250" }), "3200 / 3250 mV");
+  assert.equal(P.formatOrigDdrc({ UV_FRESH_V0_MV: "3000", UV_FRESH_V1_MV: "3060" }), "3000 / 3060 mV");
+  assert.equal(P.formatOrigDdrc({ UV_ORIG_VBAT0_MV: "3100", UV_ORIG_VBAT1_MV: "0" }), "3100 mV");
+  assert.equal(P.formatOrigDdrc({}), "—");
+
+  assert.equal(P.formatBattCapacity({ BATT_RM: "3800", BATT_REAL_FCC: "5940", BATT_FCC: "5800" }), "3800 / 5940 mAh");
+  assert.equal(P.formatBattCapacity({ BATT_RM: "3800", BATT_FCC: "5800" }), "3800 / 5800 mAh");
+  assert.equal(P.formatBattCapacity({ BATT_RM: "0", BATT_REAL_FCC: "5900" }), "0 / 5900 mAh");
+  assert.equal(P.formatBattCapacity({}), "—");
+
+  assert.equal(P.formatBattCycle({ BATT_CYCLE: "344", DEEP_DISCHG_COUNTS: "1758" }), "344 次 / 1758");
+  assert.equal(P.formatBattCycle({ BATT_CYCLE: "120" }), "120 次 / —");
+  assert.equal(P.formatBattCycle({ DEEP_DISCHG_COUNTS: "55" }), "— / 55");
+  assert.equal(P.formatBattCycle({}), "—");
+});

@@ -141,8 +141,16 @@
             <span class="kv-v"><span id="thermalCeil">—</span><small class="kv-unit">mA</small></span>
           </div>
           <div class="kv-row">
-            <span class="kv-k">模块版本</span>
-            <span class="kv-v" id="verText">—</span>
+            <span class="kv-k">原厂实时档</span>
+            <span class="kv-v" id="origDdrcVal">—</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">剩余 / 真实 FCC</span>
+            <span class="kv-v" id="battCapVal">—</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">循环 / 深放次数</span>
+            <span class="kv-v" id="battCycleVal">—</span>
           </div>
         </section>
 
@@ -326,6 +334,40 @@
           </div>
         </section>
 
+        <div class="section-label">关机电压解容</div>
+        <section class="coui-card list-card" id="uvUnlockCard">
+          <div class="switch-row">
+            <div class="switch-text">
+              <div class="switch-title-line">
+                <span class="switch-title">关机截止电压解容</span>
+                <span class="mini-tag gray" id="uvStatusPill">检测中</span>
+              </div>
+              <div class="switch-desc" id="uvUnlockDesc">下调软件欠压关机门槛</div>
+            </div>
+            <button class="coui-switch-btn" id="uvUnlockSwitch" type="button" role="switch" aria-checked="false" disabled><span class="coui-switch-thumb"></span></button>
+          </div>
+          <div class="list-sep" id="uvTargetSep"></div>
+          <label class="field-row" id="uvTargetRow" for="inUvTargetMv">
+            <span class="field-text">
+              <span class="field-title">目标关机电压</span>
+              <span class="field-sub" id="uvTargetSub">按本机配置自动计算安全范围</span>
+            </span>
+            <span class="field-input"><input id="inUvTargetMv" type="number" inputmode="numeric" step="10" min="2450" max="3300" disabled><em>mV</em></span>
+          </label>
+          <div class="switch-desc" id="uvBelowThrHint" style="color:var(--coui-amber);padding:0 16px 10px;" hidden>低于本机建议下限，低温或电池老化时可能提前关机</div>
+          <div class="list-sep" id="uvPolicySep"></div>
+          <div class="switch-row" id="uvPolicyRow">
+            <div class="switch-text">
+              <div class="switch-title-line">
+                <span class="switch-title">禁止 1% 超级省电</span>
+                <span class="mini-tag gray" id="uvPolicyPill">未启用</span>
+              </div>
+              <div class="switch-desc">不修改系统电量百分比显示，启用后可阻止电量到 1% 时自动弹出超级省电模式</div>
+            </div>
+            <button class="coui-switch-btn on" id="uvNoSuperPsSwitch" type="button" role="switch" aria-checked="true" disabled><span class="coui-switch-thumb"></span></button>
+          </div>
+        </section>
+
         <div class="section-label">温控与高温保护</div>
         <section class="coui-card list-card">
           <label class="field-row" for="inThermalTarget">
@@ -497,40 +539,6 @@
               </label>
             </div>
           </details>
-        </section>
-
-        <div class="section-label">关机电压解容</div>
-        <section class="coui-card list-card" id="uvUnlockCard">
-          <div class="switch-row">
-            <div class="switch-text">
-              <div class="switch-title-line">
-                <span class="switch-title">关机截止电压解容</span>
-                <span class="mini-tag gray" id="uvStatusPill">检测中</span>
-              </div>
-              <div class="switch-desc" id="uvUnlockDesc">下调软件欠压关机门槛</div>
-            </div>
-            <button class="coui-switch-btn" id="uvUnlockSwitch" type="button" role="switch" aria-checked="false" disabled><span class="coui-switch-thumb"></span></button>
-          </div>
-          <div class="list-sep" id="uvTargetSep"></div>
-          <label class="field-row" id="uvTargetRow" for="inUvTargetMv">
-            <span class="field-text">
-              <span class="field-title">目标关机电压</span>
-              <span class="field-sub" id="uvTargetSub">按本机配置自动计算安全范围</span>
-            </span>
-            <span class="field-input"><input id="inUvTargetMv" type="number" inputmode="numeric" step="10" min="2450" max="3300" disabled><em>mV</em></span>
-          </label>
-          <div class="switch-desc" id="uvBelowThrHint" style="color:var(--coui-amber);padding:0 16px 10px;" hidden>低于本机建议下限，低温或电池老化时可能提前关机</div>
-          <div class="list-sep" id="uvPolicySep"></div>
-          <div class="switch-row" id="uvPolicyRow">
-            <div class="switch-text">
-              <div class="switch-title-line">
-                <span class="switch-title">禁止 1% 超级省电</span>
-                <span class="mini-tag gray" id="uvPolicyPill">未启用</span>
-              </div>
-              <div class="switch-desc">不修改系统电量百分比显示，启用后可阻止电量到 1% 时自动弹出超级省电模式</div>
-            </div>
-            <button class="coui-switch-btn on" id="uvNoSuperPsSwitch" type="button" role="switch" aria-checked="true" disabled><span class="coui-switch-thumb"></span></button>
-          </div>
         </section>
 
         <div class="section-label">内核钩子开关</div>
@@ -947,15 +955,15 @@
   </div>
 
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script defer src="js/constants.js?v=114"></script>
-  <script defer src="js/parsers.js?v=114"></script>
-  <script defer src="js/state.js?v=114"></script>
-  <script defer src="js/bridge.js?v=114"></script>
-  <script defer src="js/ui.js?v=114"></script>
-  <script defer src="js/csv.js?v=114"></script>
-  <script defer src="js/adv.js?v=114"></script>
-  <script defer src="js/tuning.js?v=114"></script>
-  <script defer src="js/status.js?v=114"></script>
-  <script defer src="js/main.js?v=114"></script>
+  <script defer src="js/constants.js?v=115"></script>
+  <script defer src="js/parsers.js?v=115"></script>
+  <script defer src="js/state.js?v=115"></script>
+  <script defer src="js/bridge.js?v=115"></script>
+  <script defer src="js/ui.js?v=115"></script>
+  <script defer src="js/csv.js?v=115"></script>
+  <script defer src="js/adv.js?v=115"></script>
+  <script defer src="js/tuning.js?v=115"></script>
+  <script defer src="js/status.js?v=115"></script>
+  <script defer src="js/main.js?v=115"></script>
 </body>
 </html>

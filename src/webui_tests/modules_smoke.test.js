@@ -304,12 +304,21 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
     UV_DEFAULT_TARGET_MV: "2800",
     UV_ACTIVE: "1",
     UV_EFF_SHUTDOWN_MV: "2700",
-    UV_ORIG_VBAT0_MV: "3020",
+    UV_ORIG_VBAT0_MV: "3200",
+    UV_ORIG_VBAT1_MV: "3250",
     UV_POLICY_APPLIED: "1",
+    BATT_RM: "4120",
+    BATT_REAL_FCC: "5940",
+    BATT_CYCLE: "344",
+    DEEP_DISCHG_COUNTS: "1758",
     CFG_UV_UNLOCK_ENABLE: "1",
     CFG_UV_TARGET_MV: "2700",
     CFG_UV_NO_SUPER_PS: "1"
   });
+  assert.equal(byId.get("origDdrcVal").textContent, "3200 / 3250 mV");
+  assert.equal(byId.get("battCapVal").textContent, "4120 / 5940 mAh");
+  assert.equal(byId.get("battCycleVal").textContent, "344 次 / 1758");
+  assert.equal(byId.get("verText"), undefined);
   assert.equal(byId.get("uvUnlockSwitch").disabled, false);
   assert.equal(byId.get("uvNoSuperPsSwitch").disabled, false);
   assert.equal(byId.get("inUvTargetMv").disabled, false);

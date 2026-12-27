@@ -206,7 +206,6 @@
 
   function renderOverviewStatus(d, ctx) {
     if (d.DEVICE_MODEL) U.setText("modelText", d.DEVICE_MODEL);
-    U.setText("verText", d.MOD_VERSION || "—");
     U.setText("topBadge", d.MOD_VERSION ? ("cvchg " + d.MOD_VERSION) : "cvchg");
 
     var ph = C.PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
@@ -297,6 +296,9 @@
     var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
     var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || P.num(d.THERMAL_PRED, 0) !== 0);
     U.setText("thermalPred", hasThermalPred ? (P.num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—");
+    U.setText("origDdrcVal", P.formatOrigDdrc(d));
+    U.setText("battCapVal", P.formatBattCapacity(d));
+    U.setText("battCycleVal", P.formatBattCycle(d));
 
     U.setText("svcSummary",
       (ctx.svcUp ? "守护运行中" : "守护未运行") + " · " +

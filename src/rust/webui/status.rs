@@ -13,7 +13,7 @@ use crate::power::{cap_for_proto, ProtoCapReq};
 use crate::sys::{
     find_module_pids_fast, ht_hold_is_active, parse_i64_strict, parse_kernel_bool,
     parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
-    read_num_val, read_trimmed, shell_temp_inject_active, SysEnv, MODULE_VERSION,
+    read_num_val, read_real_fcc, read_trimmed, shell_temp_inject_active, SysEnv, MODULE_VERSION,
 };
 use crate::units::{CellMa, CellMv};
 
@@ -215,13 +215,32 @@ pub fn cmd_status(env: &SysEnv) -> String {
         ),
         None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
     };
-    let batt_cycle_str = batt_cycle
+    let batt_rm = if batt_rm > 0 {
+        batt_rm
+    } else {
+        read_trimmed(&env.batt_dir.join("battery_rm"))
+            .and_then(|s| parse_i64_strict(&s))
+            .filter(|&v| v >= 0)
+            .unwrap_or(batt_rm)
+    };
+    let (batt_real_fcc, batt_real_fcc_src) = read_real_fcc(env, (batt_fcc > 0).then_some(batt_fcc));
+    let batt_real_fcc_str = batt_real_fcc.map_or_else(String::new, |v| v.to_string());
+    let batt_cycle_opt = batt_cycle
         .or_else(|| {
             read_trimmed(&env.ps_batt_dir.join("cycle_count"))
                 .and_then(|s| parse_i64_strict(&s))
                 .filter(|&v| v >= 0)
         })
-        .map_or_else(String::new, |v| v.to_string());
+        .or_else(|| {
+            read_trimmed(&env.batt_dir.join("battery_cc"))
+                .and_then(|s| parse_i64_strict(&s))
+                .filter(|&v| v >= 0)
+        });
+    let batt_cycle_str = batt_cycle_opt.map_or_else(String::new, |v| v.to_string());
+    let deep_dischg_counts = read_trimmed(&env.common_dir().join("deep_dischg_counts"))
+        .and_then(|s| parse_i64_strict(&s))
+        .filter(|&v| v >= 0);
+    let deep_dischg_str = deep_dischg_counts.map_or_else(String::new, |v| v.to_string());
 
     let adp_pw = read_num_val(&env.adp_file);
     let cpa_pw = read_num_val(&env.cpa_file);
@@ -611,8 +630,11 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("VBUS_MV={}\n", vbus_mv));
     out.push_str(&format!("BATT_RM={}\n", batt_rm));
     out.push_str(&format!("BATT_FCC={}\n", batt_fcc));
+    out.push_str(&format!("BATT_REAL_FCC={}\n", batt_real_fcc_str));
+    out.push_str(&format!("BATT_REAL_FCC_SRC={}\n", batt_real_fcc_src));
     out.push_str(&format!("BATT_SOH={}\n", batt_soh));
     out.push_str(&format!("BATT_CYCLE={}\n", batt_cycle_str));
+    out.push_str(&format!("DEEP_DISCHG_COUNTS={}\n", deep_dischg_str));
     out.push_str(&format!("ADAPTER_POWER={}\n", adp_pw));
     out.push_str(&format!("DYN_CAP={}\n", dyn_cap));
     out.push_str(&format!("DYN_CEILING={}\n", dyn_ceil));
@@ -707,6 +729,9 @@ pub fn cmd_status(env: &SysEnv) -> String {
             pre_uv_policy: policy.uv_policy,
             proc_modules: proc_modules.as_deref(),
             blog_vbat_mv: batt_opt.as_ref().map(|b| b.vbat_mv),
+            batt_temp_01c: batt_opt.as_ref().map(|b| b.batt_temp),
+            batt_cycle: batt_cycle_opt,
+            deep_dischg_counts,
         },
     ));
     out

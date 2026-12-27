@@ -144,6 +144,7 @@ pub struct SysEnv {
     pub proc_modules: PathBuf,
     pub export_dir: PathBuf,
     pub ps_batt_dir: PathBuf,
+    pub oplus_mms_gauge_dir: PathBuf,
     pub dt_root: PathBuf,
     pub osrelease_file: PathBuf,
     pub policy_xml: PathBuf,
@@ -228,6 +229,10 @@ impl SysEnv {
         let proc_modules = env_path("PROC_MODULES", "/proc/modules");
         let export_dir = env_path("EXPORT_DIR", "/sdcard/Download/cvchg");
         let ps_batt_dir = env_path("PS_BATT_DIR", "/sys/class/power_supply/battery");
+        let oplus_mms_gauge_dir = env_path(
+            "OPLUS_MMS_GAUGE_DIR",
+            "/sys/devices/virtual/oplus_mms/gauge",
+        );
         let (dt_root, dt_root_ov) = env_path_candidates_tracked("DT_ROOT", DT_ROOT_CANDIDATES);
         let osrelease_file = env_path("OSRELEASE_FILE", "/proc/sys/kernel/osrelease");
         let policy_xml = env_path(
@@ -267,6 +272,7 @@ impl SysEnv {
             proc_modules,
             export_dir,
             ps_batt_dir,
+            oplus_mms_gauge_dir,
             dt_root,
             osrelease_file,
             policy_xml,
@@ -453,6 +459,14 @@ impl SysEnv {
 
     pub fn uv_lock_dir(&self) -> PathBuf {
         self.mod_dir.join("logs/.uv.lock")
+    }
+
+    pub fn fcc_cache_file(&self) -> PathBuf {
+        self.log_dir.join(".fcc_cache")
+    }
+
+    pub fn fcc_lock_dir(&self) -> PathBuf {
+        self.log_dir.join(".fcc.lock")
     }
 
     pub fn common_dir(&self) -> PathBuf {
@@ -1792,6 +1806,91 @@ pub fn get_device_model(env: &SysEnv) -> String {
         }
     }
     "UNKNOWN".to_string()
+}
+
+/// Pure parser extracting the latest real battery FCC (mAh) from kernel `dmesg`
+/// (`bs_update_data ... fcc=<N>`, ColorOS 16/17).
+pub fn parse_bs_update_fcc_from_dmesg(raw: &str) -> Option<i64> {
+    for line in raw.lines().rev() {
+        if line.contains("bs_update_data") {
+            if let Some(rest) = line.split("fcc=").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse::<i64>() {
+                    if v > 500 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read real battery FCC (mAh) with a 60s cache in `<log_dir>/.fcc_cache`:
+/// 1) `dmesg` `bs_update_data fcc=` (ColorOS 16/17)
+/// 2) `oplus_mms/gauge/{item_id=7,data}` (restoring prior `item_id`, ColorOS 15-safe, under `DirLock`)
+/// 3) fallback to `battery_log.batt_fcc` or `<batt_dir>/battery_fcc` (display value)
+pub fn read_real_fcc(env: &SysEnv, fallback_batt_fcc: Option<i64>) -> (Option<i64>, &'static str) {
+    let now = epoch_secs();
+    let cache = env.fcc_cache_file();
+
+    if let Some(cached) = read_trimmed(&cache) {
+        let mut it = cached.split_whitespace();
+        if let (Some(v), Some(src), Some(ts)) = (it.next(), it.next(), it.next()) {
+            if let (Ok(val), Ok(t)) = (v.parse::<i64>(), ts.parse::<u64>()) {
+                if now >= t && now - t < 60 && val > 0 {
+                    let s = match src {
+                        "bs" => "bs",
+                        "mms" => "mms",
+                        _ => "display",
+                    };
+                    return (Some(val), s);
+                }
+            }
+        }
+    }
+
+    if !env.dry_run {
+        if let Ok(out) = Command::new(find_cmd("dmesg")).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(v) = parse_bs_update_fcc_from_dmesg(&text) {
+                    let _ = write_atomic(&cache, &format!("{} bs {}\n", v, now), 0o644, false);
+                    return (Some(v), "bs");
+                }
+            }
+        }
+    }
+
+    let item_id = env.oplus_mms_gauge_dir.join("item_id");
+    let data = env.oplus_mms_gauge_dir.join("data");
+    if item_id.exists() && data.exists() {
+        let _lock = DirLock::acquire(env.fcc_lock_dir(), 15);
+        let orig = read_trimmed(&item_id);
+        if fs::write(&item_id, "7\n").is_ok() {
+            let raw = read_trimmed(&data).and_then(|s| parse_i64_strict(&s));
+            if let Some(ref o) = orig {
+                if o != "7" && !o.is_empty() {
+                    let _ = fs::write(&item_id, format!("{}\n", o));
+                }
+            }
+            if let Some(v) = raw.filter(|&v| v > 500) {
+                let _ = write_atomic(&cache, &format!("{} mms {}\n", v, now), 0o644, false);
+                return (Some(v), "mms");
+            }
+        }
+    }
+
+    let disp = fallback_batt_fcc.filter(|&v| v > 0).or_else(|| {
+        read_trimmed(&env.batt_dir.join("battery_fcc"))
+            .and_then(|s| parse_i64_strict(&s))
+            .filter(|&v| v > 0)
+    });
+    if let Some(v) = disp {
+        let _ = write_atomic(&cache, &format!("{} display {}\n", v, now), 0o644, false);
+        return (Some(v), "display");
+    }
+    (None, "none")
 }
 
 fn check_pid_file_role(pid_file: &Path, mod_dir: &str, expected_role: &str, my_pid: u32) -> u32 {
