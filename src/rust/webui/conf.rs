@@ -92,11 +92,13 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     if need_uv_reconcile {
         match crate::uv_unlock::reconcile_from_conf_unlocked(
             env,
-            new_uv,
-            policy.cell_series,
-            uv_force,
-            2,
-            None,
+            crate::uv_unlock::UvReconcileReq {
+                cfg: new_uv,
+                cell_series: policy.cell_series,
+                allow_low_volt: uv_force,
+                policy_wait_secs: 2,
+                stop_flag: None,
+            },
         ) {
             Ok(outcome) => {
                 if let Some(w) = outcome.policy_warn {
@@ -113,11 +115,13 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         if need_uv_reconcile {
             let _ = crate::uv_unlock::reconcile_from_conf_unlocked(
                 env,
-                old_uv,
-                policy.cell_series,
-                true,
-                1,
-                None,
+                crate::uv_unlock::UvReconcileReq {
+                    cfg: old_uv,
+                    cell_series: policy.cell_series,
+                    allow_low_volt: true,
+                    policy_wait_secs: 1,
+                    stop_flag: None,
+                },
             );
         }
         return (1, err_out("write_failed", None));
@@ -199,22 +203,26 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     // or votable write errors never silently leave config reset while hardware remains forced.
     if let Err(e) = crate::uv_unlock::reconcile_from_conf_unlocked(
         env,
-        default_uv,
-        old_policy.cell_series,
-        false,
-        2,
-        None,
+        crate::uv_unlock::UvReconcileReq {
+            cfg: default_uv,
+            cell_series: old_policy.cell_series,
+            allow_low_volt: false,
+            policy_wait_secs: 2,
+            stop_flag: None,
+        },
     ) {
         return (1, err_out(e.code, Some(&e.detail)));
     }
     if !conf_write_default(env, true) {
         let _ = crate::uv_unlock::reconcile_from_conf_unlocked(
             env,
-            old.uv_config(),
-            old_policy.cell_series,
-            true,
-            1,
-            None,
+            crate::uv_unlock::UvReconcileReq {
+                cfg: old.uv_config(),
+                cell_series: old_policy.cell_series,
+                allow_low_volt: true,
+                policy_wait_secs: 1,
+                stop_flag: None,
+            },
         );
         return (1, err_out("write_failed", None));
     }

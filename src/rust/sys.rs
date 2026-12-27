@@ -885,7 +885,12 @@ pub fn chmod_mode(path: &Path, mode: u32) {
     }
 }
 
-pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io::Result<()> {
+pub fn write_atomic_bytes(
+    dst: &Path,
+    content: &[u8],
+    mode: u32,
+    sync: bool,
+) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -898,7 +903,7 @@ pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io
             .write(true)
             .truncate(true)
             .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         let _ = f.flush();
         if sync {
             let _ = f.sync_all();
@@ -917,6 +922,10 @@ pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io
         }
     }
     Ok(())
+}
+
+pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io::Result<()> {
+    write_atomic_bytes(dst, content.as_bytes(), mode, sync)
 }
 
 pub fn write_raw_line(path: &Path, val: &str) -> std::io::Result<()> {

@@ -647,15 +647,18 @@
       if (P.isCmdOk(res, kv)) {
         syncBaselineFromPairs(pairs);
         if (!opts.keepDirty) setDirty(isFormDirty());
-        if (kv.UV_POLICY_WARN) {
-          U.toast("配置已生效；1% 超级省电策略未就绪 (" + kv.UV_POLICY_WARN + ")");
-        } else if (kv.DEFERRED_HIGH_TEMP === "1") {
-          U.toast("配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效");
+        var saveMsg;
+        if (kv.DEFERRED_HIGH_TEMP === "1") {
+          saveMsg = "配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效";
         } else if (kv.REPLUG_REQUIRED === "1") {
-          U.toast("配置已保存，请物理重新拔插充电器使其生效");
+          saveMsg = "配置已保存，请物理重新拔插充电器使其生效";
         } else {
-          U.toast("配置已应用并生效");
+          saveMsg = kv.UV_POLICY_WARN ? "配置已生效" : "配置已应用并生效";
         }
+        if (kv.UV_POLICY_WARN) {
+          saveMsg += "；1% 超级省电策略未就绪 (" + kv.UV_POLICY_WARN + ")";
+        }
+        U.toast(saveMsg);
         if (!opts.deferStatus && B.getPendingMutationCount() <= 1) {
           root.CVCHG.status.loadStatus(true);
         }

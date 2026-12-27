@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::sys::{
     chmod_mode, find_cmd, parse_i64_strict, read_battery_log, read_full, read_trimmed,
-    write_atomic, write_raw_line, DirLock, SysEnv,
+    write_atomic, write_atomic_bytes, write_raw_line, DirLock, SysEnv,
 };
 use crate::units::{CellMv, CellSeries};
 
@@ -61,8 +61,10 @@ fn module_dir_is_active(modules_root: &Path, self_mod_dir: &Path, name: &str) ->
     !dir.join("disable").exists() && !dir.join("remove").exists()
 }
 
-/// Detect conflict using an optional pre-read `/proc/modules` snapshot (avoids duplicate procfs reads).
-pub fn detect_conflict_with_modules(env: &SysEnv, proc_modules_text: Option<&str>) -> UvConflict {
+/// Detect whether standalone `uvctl` or legacy `uv2800` is loaded or active, reusing an optional
+/// pre-read `/proc/modules` snapshot (avoids duplicate procfs reads). Fail-closed: when active,
+/// `cvchg` refuses to overwrite or clear shutdown votables.
+pub fn detect_conflict(env: &SysEnv, proc_modules_text: Option<&str>) -> UvConflict {
     let owned;
     let mods_opt = match proc_modules_text {
         Some(s) => Some(s),
@@ -88,12 +90,6 @@ pub fn detect_conflict_with_modules(env: &SysEnv, proc_modules_text: Option<&str
         return UvConflict::Uv2800;
     }
     UvConflict::None
-}
-
-/// Detect whether standalone `uvctl` or legacy `uv2800` is loaded or active.
-/// Fail-closed: when active, `cvchg` refuses to overwrite or clear shutdown votables.
-pub fn detect_conflict(env: &SysEnv) -> UvConflict {
-    detect_conflict_with_modules(env, None)
 }
 
 /// Cached DTBO `ddrc_strategy` summary probe (zero recursive DT walks on hot WebUI polls).
@@ -143,14 +139,14 @@ pub fn probe_uv_policy(env: &SysEnv) -> Option<UvPolicy> {
     derive_uv_policy(&probe_ddrc_summary(env))
 }
 
-/// Resolve full Mode A1 capability state reusing an optional pre-probed `UvPolicy` and
-/// single-read `/proc/modules` snapshot (zero duplicate I/O on hot WebUI polls).
-pub fn resolve_uv_cap_with(
+/// Resolve full Mode A1 capability state (`Conflict` > `NoVotable` > `NoDdrcTable` > `Ready`),
+/// reusing an optional pre-probed `UvPolicy` and single-read `/proc/modules` snapshot.
+pub fn resolve_uv_cap(
     env: &SysEnv,
     pre_uv_policy: Option<Option<UvPolicy>>,
     proc_modules_text: Option<&str>,
 ) -> UvCapState {
-    let conflict = detect_conflict_with_modules(env, proc_modules_text);
+    let conflict = detect_conflict(env, proc_modules_text);
     if conflict != UvConflict::None {
         return UvCapState::Conflict(conflict);
     }
@@ -165,11 +161,6 @@ pub fn resolve_uv_cap_with(
         Some(pol) => UvCapState::Ready(pol),
         None => UvCapState::Unsupported(UvUnsupportedReason::NoDdrcTable),
     }
-}
-
-/// Resolve full Mode A1 capability state (`Conflict` > `NoVotable` > `NoDdrcTable` > `Ready`).
-pub fn resolve_uv_cap(env: &SysEnv) -> UvCapState {
-    resolve_uv_cap_with(env, None, None)
 }
 
 fn load_policy_state(env: &SysEnv) -> UvPolicyState {
@@ -466,11 +457,8 @@ fn apply_super_ps_policy(
             let data = fs::read(&env.policy_xml)
                 .map_err(|e| format!("read original policy xml failed: {}", e))?;
             let bak = env.uv_policy_backup_file();
-            if let Some(p) = bak.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            fs::write(&bak, data).map_err(|e| format!("backup policy xml failed: {}", e))?;
-            chmod_mode(&bak, 0o600);
+            write_atomic_bytes(&bak, &data, 0o600, true)
+                .map_err(|e| format!("backup policy xml failed: {}", e))?;
             next_orig = PolicyOrigState::Existed;
         } else {
             next_orig = PolicyOrigState::Absent;
@@ -526,8 +514,7 @@ fn restore_super_ps_policy(env: &SysEnv, state: &mut UvPolicyState) {
             let bak = env.uv_policy_backup_file();
             if bak.is_file() {
                 if let Ok(data) = fs::read(&bak) {
-                    if fs::write(&env.policy_xml, data).is_ok() {
-                        chmod_mode(&env.policy_xml, 0o600);
+                    if write_atomic_bytes(&env.policy_xml, &data, 0o600, true).is_ok() {
                         let _ = Command::new(find_cmd("chown"))
                             .args(["system:system", &env.policy_xml.to_string_lossy()])
                             .stdout(Stdio::null())
@@ -625,21 +612,28 @@ fn reconcile_desired(
     }
 }
 
+/// Strongly-typed request parameters for Mode A1 hardware reconciliation.
+#[derive(Clone, Copy)]
+pub struct UvReconcileReq<'a> {
+    pub cfg: UvConfig,
+    pub cell_series: CellSeries,
+    pub allow_low_volt: bool,
+    pub policy_wait_secs: u64,
+    pub stop_flag: Option<&'a AtomicBool>,
+}
+
 /// Reconcile Mode A1 hardware state assuming caller ALREADY holds `logs/.uv.lock`
 /// (eliminates TOCTOU between validation, hardware reconciliation, and `cvchg.conf` writes).
 pub fn reconcile_from_conf_unlocked(
     env: &SysEnv,
-    cfg: UvConfig,
-    cell_series: CellSeries,
-    allow_low_volt: bool,
-    policy_wait_secs: u64,
-    stop_flag: Option<&AtomicBool>,
+    req: UvReconcileReq<'_>,
 ) -> Result<UvApplyOutcome, UvApplyError> {
-    let cap = resolve_uv_cap(env);
+    let cap = resolve_uv_cap(env, None, None);
     let mut state = load_policy_state(env);
-    let obs = read_uv_obs(env, cap, cell_series, &state, None);
-    let desired = policy::decide_uv_hw(cap, cfg, &obs, allow_low_volt)?;
-    let policy_warn = reconcile_desired(env, desired, &mut state, policy_wait_secs, stop_flag)?;
+    let obs = read_uv_obs(env, cap, req.cell_series, &state, None);
+    let desired = policy::decide_uv_hw(cap, req.cfg, &obs, req.allow_low_volt)?;
+    let policy_warn =
+        reconcile_desired(env, desired, &mut state, req.policy_wait_secs, req.stop_flag)?;
     Ok(UvApplyOutcome {
         desired,
         policy_warn,
@@ -649,24 +643,13 @@ pub fn reconcile_from_conf_unlocked(
 /// Reconcile Mode A1 hardware state under `logs/.uv.lock`.
 pub fn reconcile_from_conf(
     env: &SysEnv,
-    cfg: UvConfig,
-    cell_series: CellSeries,
-    allow_low_volt: bool,
-    policy_wait_secs: u64,
-    stop_flag: Option<&AtomicBool>,
+    req: UvReconcileReq<'_>,
 ) -> Result<UvApplyOutcome, UvApplyError> {
     let _lock = DirLock::acquire(env.uv_lock_dir(), 40).ok_or_else(|| UvApplyError {
         code: "lock_busy",
         detail: "uv_lock".to_string(),
     })?;
-    reconcile_from_conf_unlocked(
-        env,
-        cfg,
-        cell_series,
-        allow_low_volt,
-        policy_wait_secs,
-        stop_flag,
-    )
+    reconcile_from_conf_unlocked(env, req)
 }
 
 /// Boot-time Mode A1 sync called by `service.rs` once drivers stabilize (before `cvchg wait`).
@@ -677,7 +660,14 @@ pub fn sync_on_boot(
     cell_series: CellSeries,
     stop_flag: &AtomicBool,
 ) -> String {
-    match reconcile_from_conf(env, cfg, cell_series, false, 10, Some(stop_flag)) {
+    let req = UvReconcileReq {
+        cfg,
+        cell_series,
+        allow_low_volt: false,
+        policy_wait_secs: 10,
+        stop_flag: Some(stop_flag),
+    };
+    match reconcile_from_conf(env, req) {
         Ok(out) => match out.desired {
             DesiredUvHw::NoOp => {
                 if cfg.enable {
@@ -715,7 +705,7 @@ pub fn sync_on_boot(
 /// Respects conflict guard so uninstalling `cvchg` never clears an active standalone `uvctl`.
 pub fn cleanup_on_uninstall(env: &SysEnv) -> String {
     let _lock = DirLock::acquire(env.uv_lock_dir(), 20);
-    let conflict = detect_conflict(env);
+    let conflict = detect_conflict(env, None);
     let mut state = load_policy_state(env);
     let mut cleared = false;
 
@@ -750,7 +740,7 @@ pub struct UvStatusCtx<'a> {
 
 /// Emit Mode A1 status keys for `webui status` (strictly `KEY=VALUE` protocol).
 pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
-    let cap = resolve_uv_cap_with(env, Some(ctx.pre_uv_policy), ctx.proc_modules);
+    let cap = resolve_uv_cap(env, Some(ctx.pre_uv_policy), ctx.proc_modules);
     let state = load_policy_state(env);
     let obs = read_uv_obs(env, cap, ctx.cell_series, &state, ctx.blog_vbat_mv);
     let pol = cap.policy();
@@ -821,7 +811,7 @@ pub fn emit_status_kv(env: &SysEnv, ctx: UvStatusCtx<'_>) -> String {
 
 /// Emit sanitized read-only `[UV_SHUTDOWN]` diagnostic section for `cvchg recon` and `bundle`.
 pub fn emit_recon_section(env: &SysEnv, cell_series: CellSeries) -> String {
-    let cap = resolve_uv_cap(env);
+    let cap = resolve_uv_cap(env, None, None);
     let state = load_policy_state(env);
     let obs = read_uv_obs(env, cap, cell_series, &state, None);
     let btype = read_trimmed(&env.batt_dir.join("battery_type")).unwrap_or_else(|| "NA".into());

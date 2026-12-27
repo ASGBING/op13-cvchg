@@ -9,7 +9,7 @@
 - **Pre-commit 门禁**：仓库已挂载 `.git/hooks/pre-commit`，提交前自动校验 `noreply` 邮箱、禁止目录及暂存区敏感信息。
 
 ## 2. 目录与构建环境
-- 核心源码：`src/cvchg.c`、`src/rust/`（零依赖 Rust 统一二进制，含 `control/` 决策与 I/O 外壳、`webui/` 后端 CLI 子模块）、`src/webui_tests/`（零依赖 `node --test` WebUI 单测与冒烟测试）、`src/build.sh`、`Cargo.toml`、`.cargo/config.toml`
+- 核心源码：`src/cvchg.c`、`src/rust/`（零依赖 Rust 统一二进制，含 `control/` 决策与 I/O 外壳、`uv_unlock/` Mode A1 关机电压解容、`webui/` 后端 CLI 子模块）、`src/webui_tests/`（零依赖 `node --test` WebUI 单测与冒烟测试）、`src/build.sh`、`Cargo.toml`、`.cargo/config.toml`
 - 历史归档：`src/legacy-shell/`（`v1.24.5` 旧版 Shell + `charger_wait.c` 控制器留档，不参与构建打包）
 - 模块打包目录：`产物/cvchg/`（由 `bin/cvchg` 静态二进制、`bin/cvchg.ko`、薄包装 `.sh` 与零构建模块化 `webroot/`（`index.html`/`style.css`/`js/*.js`）组成）
 - 本机外部内核树与含 `pyelftools` 的 Python 路径通过未入库的 `.local/build.env`（`KB`、`PYTHON_ELF`）自动加载，禁止在 `src/build.sh` 中硬编码本机绝对路径；Rust 交叉编译需安装 `rustup target add aarch64-unknown-linux-musl`（内置 `rust-lld` 静态链接，无需外置交叉 gcc）。
