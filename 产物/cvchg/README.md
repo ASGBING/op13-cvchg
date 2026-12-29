@@ -83,8 +83,7 @@ cvchg/
 | 电流上限 | `UFCS_CAP_MAX` | `9100` | `500..13700`（mA，仅控制 UFCS；按机型 DTBO 标定，向后兼容旧键 `CAP_MAX`） |
 | 电流上限 | `PPS_CAP_MAX` | `5000` | `500..6000`（mA，独立控制 PPS 电流上限，与机型表解耦） |
 | 电流上限 | `SVOOC_CAP_MAX` | `9100` | `500..12700`（mA，独立控制 SVOOC 11V 总线电流上限，100mA 步进） |
-| 起始爬升 | `RAMP_COARSE_MA` | `500` | `0..2000`（mA/拍，`0` 表示关闭粗调爬升） |
-| 起始爬升 | `RAMP_COARSE_BELOW_PCT` | `100` | `0..100`（`%`，低于 cap 此比例且端压低于预警区走粗调爬升） |
+| 起始爬升 | `RAMP_COARSE_MA` | `500` | `0..2000`（mA/拍，`0` 表示关闭深度恒流粗调爬升） |
 | 恒压目标 | `SETPOINT` | `4560` | `4300..4585`（mV，UFCS 目标单芯电压） |
 | 恒压目标 | `PPS_SETPOINT` | `4550` | `4200..4590`（mV；`LADDER_HOOK_ENABLE=0` 时必须 `<= 4490`） |
 | 恒压目标 | `FV_TARGET` | `4560` | `4000..4600`（mV，必须 `>= SETPOINT`） |
@@ -95,8 +94,7 @@ cvchg/
 | 过压红线 | `FAILSAFE` | `4575` | `> HARD_RED` 且 `<= 4600`（mV，触发锁存） |
 | 过压红线 | `FAILSAFE_HOLD_TICKS` | `3` | `1..10`（连续达标拍数） |
 | 过压红线 | `FAILSAFE_RECOVER_MV` | `4200` | `3800..<= WARN_ZONE`（mV，低于此值解锁） |
-| CV_ONLY | `SOC_CV_ONLY` | `85` | `0..100`（`%`） |
-| CV_ONLY | `VBAT_CV_ONLY` | `4560` | `4000..4600`（mV） |
+| 恒压区 | `SOC_CV_ONLY` | `85` | `0..100`（`%`，恒压区状态标注与 30s 尾段交接门限，不锁死升流恢复） |
 | 内核钩子 | `FULL_HOOK_ENABLE` | `1` | `0` / `1`（接管期启用 UFCS/PPS/SVOOC(AP) 满充票拦截） |
 | 内核钩子 | `FULL_HOOK_MAX_TEMP` | `495` | `300..495`（`0.1°C`，钩子温度安全阀） |
 | 内核钩子 | `LADDER_HOOK_ENABLE` | `1` | `0` / `1`（接管期改写阶梯末档电压） |
@@ -108,7 +106,6 @@ cvchg/
 | Timer Reset | `TIMER_RESET_PULSE_MS` | `2000` | `1000..5000`（毫秒） |
 | Timer Reset | `TIMER_RESET_VBAT_MARGIN` | `25` | `0..200`（mV，端压须 `<= eff_setpoint - margin`） |
 | 重接管 | `MAX_REENGAGE` | `3` | `0..10`（`0` 表示首次 `BUS_DROP` 即熔断，不阻断首次接管） |
-| PID 参数 | `KP` / `KI` / `KD` | `2` / `1` / `6` | 各 `0..100` |
 | 满充终止 | `TERM_CURR` | `1100` | `100..3000`（11V 总线口径 mA；1S 约等效 2× 电芯电流） |
 | 满充终止 | `TERM_SOC` | `100` | `90..100`（`%`；拔线前跌至 `< TERM_SOC - 5` 自动复充） |
 | 满充终止 | `TERM_COUNT` | `3` | `1..10`（连续达标拍数） |

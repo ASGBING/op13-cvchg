@@ -252,13 +252,16 @@
     var maxTempC = (pol.engageMaxTemp / 10).toFixed(1);
     var maxResumeC = (Math.max(300, pol.engageMaxTemp - 1) / 10).toFixed(1);
 
+    if ($("inThermalTarget")) $("inThermalTarget").max = maxTempC;
+    if ($("inNightThermalTarget")) $("inNightThermalTarget").max = maxTempC;
     if ($("inEngageMaxTemp")) $("inEngageMaxTemp").max = maxTempC;
     if ($("inEngageResumeTemp")) $("inEngageResumeTemp").max = maxResumeC;
-    U.setText("thermalTargetSub", "30 – 49.5 °C · 充电时尽量维持在此温度附近");
-    U.setText("nightThermalTargetSub", "30 – 49.5 °C · 夜间充电维持的目标温度");
+    if ($("inFullHookTemp")) $("inFullHookTemp").max = maxTempC;
+    U.setText("thermalTargetSub", "30 – " + maxTempC + " °C · 充电时尽量维持在此温度附近");
+    U.setText("nightThermalTargetSub", "30 – " + maxTempC + " °C · 夜间充电维持的目标温度");
     U.setText("engageMaxTempSub", "35 – " + maxTempC + " °C · 达到即交还原厂");
     U.setText("engageResumeTempSub", "30 – " + maxResumeC + " °C · 须低于退回阈值");
-    U.setText("fullHookTempSub", "30 – 49.5 °C · 超温自动关闭满充拦截");
+    U.setText("fullHookTempSub", "30 – " + maxTempC + " °C · 超温自动关闭满充拦截");
 
     if ($("inPpsCapMax")) $("inPpsCapMax").max = "6000";
     U.setText("ufcsCapMaxSub", "500 – 13700 mA");

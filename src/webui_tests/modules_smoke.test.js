@@ -265,16 +265,27 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
     TFG_STAT: "1 786 12"
   });
   assert.equal(byId.get("phaseText").textContent, "恒压调节");
+  assert.equal(byId.get("inThermalTarget").max, "48.5");
+  assert.equal(byId.get("inNightThermalTarget").max, "48.5");
   assert.equal(byId.get("inEngageMaxTemp").max, "48.5");
   assert.equal(byId.get("inEngageResumeTemp").max, "48.4");
+  assert.equal(byId.get("inFullHookTemp").max, "48.5");
+  assert.match(byId.get("thermalTargetSub").textContent, /48\.5/);
+  assert.match(byId.get("nightThermalTargetSub").textContent, /48\.5/);
   assert.match(byId.get("engageMaxTempSub").textContent, /48\.5/);
+  assert.match(byId.get("fullHookTempSub").textContent, /48\.5/);
   assert.match(byId.get("guardState").children[0].children[1].textContent, /硬底线/);
 
-  // Low-temp & drop-latched HoldStates must emit clear user notices
+  // Low-temp (<15.0°C / resume >=17.0°C) & drop-latched HoldStates must emit accurate user notices
+  win.ksu = { exec() {} };
   win.CVCHG.status.renderStatus({ RESULT: "ok", MOD_VERSION: "v2.5.0", CTL_PHASE: "low_temp", HOOK_LOADED: "1" });
   assert.equal(byId.get("phaseText").textContent, "低温交还原厂");
+  const ltNotices = byId.get("notices").children[0].children.map((n) => n.children[1].textContent).join(" | ");
+  assert.match(ltNotices, /<15\.0°C/);
+  assert.match(ltNotices, /17\.0°C/);
   win.CVCHG.status.renderStatus({ RESULT: "ok", MOD_VERSION: "v2.5.0", CTL_PHASE: "drop_latched", HOOK_LOADED: "1" });
   assert.equal(byId.get("phaseText").textContent, "掉 5V 熔断");
+  delete win.ksu;
 
   win.CVCHG.status.renderStatus({
     RESULT: "ok",

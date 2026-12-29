@@ -185,6 +185,19 @@ test("validateConfBeforeSave enforces cross-key safety invariants", () => {
     P.validateConfBeforeSave({ ...baseVals, FAILSAFE_RECOVER_MV: 4510 }, pol, {}),
     /FAILSAFE_RECOVER_MV/
   );
+  const pol485 = P.getPolicy({ POLICY_PPS_VALIDATE_MAX_MV: "4490", POLICY_ENGAGE_MAX_TEMP: "485" });
+  assert.match(
+    P.validateConfBeforeSave({ ...baseVals, ENGAGE_MAX_TEMP: 485, THERMAL_TARGET: 490 }, pol485, {}),
+    /48\.5°C/
+  );
+  assert.match(
+    P.validateConfBeforeSave({ ...baseVals, ENGAGE_MAX_TEMP: 485, NIGHT_THERMAL_TARGET: 490 }, pol485, {}),
+    /48\.5°C/
+  );
+  assert.match(
+    P.validateConfBeforeSave({ ...baseVals, ENGAGE_MAX_TEMP: 485, FULL_HOOK_MAX_TEMP: 490 }, pol485, {}),
+    /48\.5°C/
+  );
 });
 
 test("adv formatting, HHMM helpers, CSV filtering, and protocol labels work cleanly", () => {
@@ -366,6 +379,18 @@ test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect m
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "invalid_temp_bounds" }, "fallback", { POLICY_ENGAGE_MAX_TEMP: "485" }),
     "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 48.5°C"
+  );
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "invalid_value", DETAIL: "THERMAL_TARGET" }, "fallback", { POLICY_ENGAGE_MAX_TEMP: "485" }),
+    "目标平衡温度需在 30.0 – 48.5°C 范围内 (THERMAL_TARGET)"
+  );
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "invalid_value", DETAIL: "NIGHT_THERMAL_TARGET" }, "fallback", { POLICY_ENGAGE_MAX_TEMP: "485" }),
+    "夜间目标温度需在 30.0 – 48.5°C 范围内 (NIGHT_THERMAL_TARGET)"
+  );
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "invalid_value", DETAIL: "FULL_HOOK_MAX_TEMP" }, "fallback", { POLICY_ENGAGE_MAX_TEMP: "485" }),
+    "满充拦截温度需在 30.0 – 48.5°C 范围内 (FULL_HOOK_MAX_TEMP)"
   );
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", {}),

@@ -217,9 +217,11 @@
     } else if (code === "invalid_temp_bounds") {
       base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
-      base = "目标平衡温度需在 30.0 – 49.5°C 范围内";
+      base = "目标平衡温度需在 30.0 – " + (pol.engageMaxTemp / 10).toFixed(1) + "°C 范围内";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "NIGHT_THERMAL_TARGET") {
-      base = "夜间目标温度需在 30.0 – 49.5°C 范围内";
+      base = "夜间目标温度需在 30.0 – " + (pol.engageMaxTemp / 10).toFixed(1) + "°C 范围内";
+    } else if (code === "invalid_value" && kv && kv.DETAIL === "FULL_HOOK_MAX_TEMP") {
+      base = "满充拦截温度需在 30.0 – " + (pol.engageMaxTemp / 10).toFixed(1) + "°C 范围内";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "NIGHT_THERMAL_WINDOW") {
       base = "夜间温控开始与结束时间不能相同";
     } else if (code === "invalid_value" && kv && (kv.DETAIL === "NIGHT_THERMAL_START" || kv.DETAIL === "NIGHT_THERMAL_END")) {
@@ -467,6 +469,15 @@
     }
     if (vals.ENGAGE_MAX_TEMP > pol.engageMaxTemp) {
       return "退回阈值 MAX_TEMP 不能大于当前机型上限 " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
+    }
+    if (vals.THERMAL_TARGET !== undefined && vals.THERMAL_TARGET > pol.engageMaxTemp) {
+      return "目标平衡温度不能大于当前机型上限 " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
+    }
+    if (vals.NIGHT_THERMAL_TARGET !== undefined && vals.NIGHT_THERMAL_TARGET > pol.engageMaxTemp) {
+      return "夜间目标温度不能大于当前机型上限 " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
+    }
+    if (vals.FULL_HOOK_MAX_TEMP !== undefined && vals.FULL_HOOK_MAX_TEMP > pol.engageMaxTemp) {
+      return "满充拦截温度不能大于当前机型上限 " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
     }
     if (vals.WARN_ZONE >= vals.STOP_ZONE) {
       return "慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV) 必须小于停升区 STOP_ZONE (" + vals.STOP_ZONE + "mV)";
