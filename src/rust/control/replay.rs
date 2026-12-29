@@ -8,6 +8,7 @@
 // - In-repo sanitized traces run in CI; local `.local/issue/**/*.csv(.gz)` corpus runs automatically
 //   when present on the maintainer's workstation.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1333,11 +1334,19 @@ fn replay_system_id_and_delta_response_counterfactual_mitigates_ovp() {
 
 /// Automatically replays every real-device `.csv`/`.csv.gz` under `.local/issue/` when present locally,
 /// running BOTH open-loop parity replay and 2RC delta-response counterfactual replay.
-/// Gracefully no-ops in CI where `.local/` is gitignored and absent.
+/// Gracefully no-ops in CI where `.local/` is gitignored and absent unless `CVCHG_REQUIRE_CORPUS=1`.
 #[test]
 fn replay_local_issue_corpus_when_present() {
+    let require_corpus = std::env::var("CVCHG_REQUIRE_CORPUS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".local/issue");
     if !root.is_dir() {
+        assert!(
+            !require_corpus,
+            "CVCHG_REQUIRE_CORPUS=1 set but local issue corpus directory is missing: {}",
+            root.display()
+        );
         return;
     }
     let mut csv_files = Vec::new();
@@ -1346,6 +1355,11 @@ fn replay_local_issue_corpus_when_present() {
     if let Some(ref extra) = extra_root {
         if extra.is_dir() {
             collect_csv_files(extra, &mut csv_files);
+        } else if require_corpus {
+            panic!(
+                "CVCHG_REQUIRE_CORPUS=1 set but CVCHG_EXTRA_REPLAY_DIR is not a directory: {}",
+                extra.display()
+            );
         }
     }
     assert!(
@@ -1360,6 +1374,7 @@ fn replay_local_issue_corpus_when_present() {
     let mut ol_total_fs = 0usize;
     let mut cf_total_fs = 0usize;
     let mut golden_checked = 0usize;
+    let mut golden_hits: BTreeSet<&'static str> = BTreeSet::new();
 
     for path in &csv_files {
         let Some(text) = read_csv_text(path) else {
@@ -1437,6 +1452,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat A: PLC110 R4 (910mA 44-minute circular deadlock in v2.5.0)
         if rel.ends_with("cvchg-run-1798524057.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_a_plc110_r4");
             assert_eq!(cf.replay.failsafe_latches, 0, "Cat A PLC110 R4 must not FAILSAFE-latch");
             assert!(
                 cf.replay.mid_soc_floor_lock_rows < 30,
@@ -1449,6 +1465,11 @@ fn replay_local_issue_corpus_when_present() {
             || rel.ends_with("cvchg-run-1798472501.csv.gz")
         {
             golden_checked += 1;
+            if rel.ends_with("cvchg-run-1798438527.csv.gz") {
+                golden_hits.insert("cat_e_plc110_r1");
+            } else {
+                golden_hits.insert("cat_e_plc110_r3");
+            }
             if let Some(el_ms) = rep.term_elapsed_ms {
                 assert!(
                     el_ms >= 1500,
@@ -1464,6 +1485,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat G: PLC110 R2 (SOC=97% tgt=1423mA sustained 5V drop stuck 12m44s in v2.5.0)
         if rel.ends_with("cvchg-run-1798459473.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_g_plc110_r2");
             assert!(
                 rep.tail_handover_events >= 1,
                 "Cat G PLC110 R2 SOC=97% 5V drop must release cleanly via TERMINATE_TAIL"
@@ -1473,6 +1495,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat B: GH #17 PKR110 55W PPS unlock (locked at 300mA for 12m in v2.5.0)
         if rel.ends_with("cvchg-run-1798353971.csv") {
             golden_checked += 1;
+            golden_hits.insert("cat_b_pkr110_17");
             assert_eq!(cf.replay.failsafe_events, 0, "Cat B PKR110 #17 CF must have 0 FAILSAFE");
             assert!(
                 rep.max_target_ma >= 4500,
@@ -1488,6 +1511,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat B+C+H: PKG110 17°C cold tail 1S AP-SVOOC (598->500mA 20m lock + 129x HR in v2.5.0)
         if rel.ends_with("cvchg-run-1798368022.csv") {
             golden_checked += 1;
+            golden_hits.insert("cat_bc_pkg110_cold");
             assert_eq!(cf.replay.failsafe_latches, 0, "Cat B/C PKG110 cold tail must not FAILSAFE-latch");
             assert!(
                 cf.replay.hard_red_events <= 5,
@@ -1504,6 +1528,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat B: GH #8 RMX6688 1S AP-SVOOC (588mA 9.9m lock in v2.4.1)
         if rel.ends_with("cvchg-run-1798134210.csv") {
             golden_checked += 1;
+            golden_hits.insert("cat_b_rmx6688_8");
             assert_eq!(cf.replay.failsafe_events, 0, "Cat B RMX6688 #8 CF must have 0 FAILSAFE");
             assert_eq!(cf.replay.hard_red_events, 0, "Cat B RMX6688 #8 CF must have 0 HARD_RED");
             assert!(
@@ -1515,11 +1540,13 @@ fn replay_local_issue_corpus_when_present() {
         // Cat C: PKX110 1S UFCS sawtooth & RMX5010 cold OVP
         if rel.ends_with("cvchg-run-1798016230.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_c_pkx110_16230");
             assert_eq!(cf.replay.failsafe_latches, 0, "Cat C PKX110 1798016230 must not FAILSAFE-latch");
             assert!(cf.replay.hard_red_events <= 2, "got hr={}", cf.replay.hard_red_events);
         }
         if rel.ends_with("cvchg-run-1798017010.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_c_pkx110_17010");
             assert!(
                 cf.replay.failsafe_latches <= 1 && !cf.replay.failsafe_breaker,
                 "Cat C PKX110 1798017010 must recover from single 4604mV spike without breaker"
@@ -1528,6 +1555,7 @@ fn replay_local_issue_corpus_when_present() {
         }
         if rel.ends_with("cvchg-run-1797560864.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_c_rmx5010_cold");
             assert!(
                 cf.replay.failsafe_latches <= 1 && !cf.replay.failsafe_breaker,
                 "Cat C RMX5010 cold must prevent repeat FAILSAFE_HOLD breaker (was 2/2), got {}/{}",
@@ -1546,6 +1574,11 @@ fn replay_local_issue_corpus_when_present() {
             || rel.ends_with("cvchg-run-1798222007.csv")
         {
             golden_checked += 1;
+            if rel.ends_with("cvchg-run-1798012966.csv.gz") {
+                golden_hits.insert("cat_d_pkg110_11v");
+            } else {
+                golden_hits.insert("cat_d_pms110_11v");
+            }
             assert!(
                 rep.cp_headroom_events + rep.hw_trip_events >= 1,
                 "Cat D {} must fire CP_HEADROOM or HW_TRIP on 11V rail spike",
@@ -1555,6 +1588,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat F: GH #5 PMS110 thermal saturation (must not spam 4x TIMER_RESET)
         if rel.ends_with("cvchg-run-1798115855.csv") {
             golden_checked += 1;
+            golden_hits.insert("cat_f_pms110_5");
             assert!(
                 rep.timer_resets <= 2,
                 "Cat F PMS110 #5 must bound ineffective resets (<=2, was 4), got {}",
@@ -1564,6 +1598,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat C + G: GH #13 PJX110 1094-cycle aging (R~270mOhm) & 600mA 5V drop
         if rel.ends_with("cvchg-run-1798204432.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_c_pjx110_aging");
             assert!(
                 !cf.replay.failsafe_breaker,
                 "Cat C PJX110 aging must recover cleanly via calm_ocv without 2-trip breaker"
@@ -1571,6 +1606,7 @@ fn replay_local_issue_corpus_when_present() {
         }
         if rel.ends_with("cvchg-run-1798204654.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_g_pjx110_drop");
             assert!(
                 rep.bus_drop_events + rep.tail_handover_events >= 1,
                 "Cat G PJX110 #13 600mA 5V drop must trigger BUS_DROP release"
@@ -1579,6 +1615,7 @@ fn replay_local_issue_corpus_when_present() {
         // Cat G: GH #4 PJZ110 powerbank BASE_MAX_VOTER=4100mA
         if rel.ends_with("cvchg-run-1798104494.csv") {
             golden_checked += 1;
+            golden_hits.insert("cat_g_pjz110_4");
             assert!(
                 rep.max_target_ma <= 4100 && cf.replay.max_target_ma <= 4100,
                 "Cat G PJZ110 #4 must obey BASE_MAX_VOTER=4100mA, got OL={} CF={}",
@@ -1589,12 +1626,14 @@ fn replay_local_issue_corpus_when_present() {
         // Cat G: RMX5200 SOC=1% 2s transient VBUS dip survival
         if rel.ends_with("cvchg-run-1798283629.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_g_rmx5200_1pct");
             assert_eq!(rep.bus_drop_events, 0, "Cat G RMX5200 1% 2s dip must not BUS_DROP");
             assert_eq!(cf.replay.failsafe_events, 0);
         }
         // Cat G: PJD110 low-FV 4470mV PPS stability
         if rel.ends_with("cvchg-run-1798069443.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("cat_g_pjd110_4470");
             assert_eq!(cf.replay.failsafe_events, 0, "Cat G PJD110 low-FV must have 0 FAILSAFE");
             assert!(
                 cf.replay.max_vbat_mv <= 4480,
@@ -1605,6 +1644,7 @@ fn replay_local_issue_corpus_when_present() {
         // Healthy GH #2 screen-on 55W PPS baseline
         if rel.ends_with("cvchg-run-1797565297.csv.gz") {
             golden_checked += 1;
+            golden_hits.insert("gh2_screen_on_pps");
             let cf_on = replay_csv_counterfactual(&parsed, model, &meta, true);
             assert_eq!(cf_on.replay.failsafe_events, 0, "GH #2 screen-on PPS must have 0 FAILSAFE");
             assert!(
@@ -1655,6 +1695,7 @@ fn replay_local_issue_corpus_when_present() {
                 );
             }
             if rel.ends_with("cvchg-run-1797779940.csv.gz") {
+                golden_hits.insert("tier1_pjz110_1797779940");
                 let rep_screen = replay_csv_records(&parsed, model, &meta, true);
                 let cf_screen = replay_csv_counterfactual(&parsed, model, &meta, true);
                 assert_eq!(rep_screen.failsafe_events, 0);
@@ -1667,8 +1708,64 @@ fn replay_local_issue_corpus_when_present() {
 
     assert!(replayed_count >= 1, "must replay at least one real CSV");
     assert!(total_rows > 1000, "expected substantial real corpus ticks, got {}", total_rows);
+    const REQUIRED_LOCAL_GOLDENS: &[&str] = &[
+        "cat_b_pkr110_17",
+        "cat_bc_pkg110_cold",
+        "cat_b_rmx6688_8",
+        "cat_c_pkx110_16230",
+        "cat_c_pkx110_17010",
+        "cat_c_rmx5010_cold",
+        "cat_d_pkg110_11v",
+        "cat_d_pms110_11v",
+        "cat_f_pms110_5",
+        "cat_c_pjx110_aging",
+        "cat_g_pjx110_drop",
+        "cat_g_pjz110_4",
+        "cat_g_rmx5200_1pct",
+        "cat_g_pjd110_4470",
+        "gh2_screen_on_pps",
+        "tier1_pjz110_1797779940",
+    ];
+    let missing_local: Vec<&str> = REQUIRED_LOCAL_GOLDENS
+        .iter()
+        .copied()
+        .filter(|tag| !golden_hits.contains(tag))
+        .collect();
+    assert!(
+        missing_local.is_empty(),
+        "missing required local golden regression cases: {:?}",
+        missing_local
+    );
+    assert!(
+        golden_checked >= 25,
+        "expected >=25 local golden regression checks, got {}",
+        golden_checked
+    );
+    const PLC110_GOLDENS: &[&str] = &[
+        "cat_a_plc110_r4",
+        "cat_e_plc110_r1",
+        "cat_e_plc110_r3",
+        "cat_g_plc110_r2",
+    ];
+    if PLC110_GOLDENS.iter().any(|tag| golden_hits.contains(tag)) {
+        let missing_plc: Vec<&str> = PLC110_GOLDENS
+            .iter()
+            .copied()
+            .filter(|tag| !golden_hits.contains(tag))
+            .collect();
+        assert!(
+            missing_plc.is_empty(),
+            "partial PLC110 corpus detected; missing cases: {:?}",
+            missing_plc
+        );
+        assert!(
+            golden_checked >= 29,
+            "expected >=29 golden regression checks with PLC110 R1-R4 loaded, got {}",
+            golden_checked
+        );
+    }
     eprintln!(
-        "[REPLAY SUMMARY] replayed={} real CSV sessions (2RC identified={}, golden_gates_checked={}), total_ticks={}, total FAILSAFE events: open-loop={} -> counterfactual={}",
-        replayed_count, identified_count, golden_checked, total_rows, ol_total_fs, cf_total_fs
+        "[REPLAY SUMMARY] replayed={} real CSV sessions (2RC identified={}, golden_gates_checked={}, named_cases={}), total_ticks={}, total FAILSAFE events: open-loop={} -> counterfactual={}",
+        replayed_count, identified_count, golden_checked, golden_hits.len(), total_rows, ol_total_fs, cf_total_fs
     );
 }

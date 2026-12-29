@@ -62,17 +62,18 @@ pub use pacer::{
 };
 #[cfg(test)]
 pub use pid::{
-    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, CvInput, DynamicsObs, GaugeTracker,
-    HwTripDetector, HwTripObs, VoltageCvVoter, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA,
-    HIGH_R_MIN_CELL_IBAT_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, POST_CUT_CALM_MS,
-    POST_DROP_CALM_MS, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    cp_vbus_headroom_bounds, CvInput, DynamicsObs, GaugeTracker, HwTripDetector, HwTripObs,
+    VoltageCvVoter, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA, HIGH_R_MIN_CELL_IBAT_MA,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, POST_CUT_CALM_MS, POST_DROP_CALM_MS, WIDE_R_MIN_DI_MA,
+    WIDE_R_MOHM_THRESH,
 };
 pub use proto::{CurrentActuator, FastProto};
 #[cfg(test)]
 pub use proto::{
-    pps_floor_stall_min_target, FailsafeCutReq, PpsVbusFloorGuard, TimerResetStrategy,
-    PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_KERNEL_DEADBAND_CELL_MA, PPS_STOP_BRAKE_CELL_MA,
-    PPS_VBUS_FLOOR_DROP_RESET_MV, PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
+    is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FailsafeCutReq, PpsFloorObs,
+    PpsVbusFloorGuard, TimerResetStrategy, PPS_FLOOR_RELIEF_OFFSET_CELL_MA,
+    PPS_KERNEL_DEADBAND_CELL_MA, PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV,
+    PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
 };
 use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]

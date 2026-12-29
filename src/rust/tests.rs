@@ -15,7 +15,8 @@ use crate::control::{
     timer_reset_poll_should_break, update_cool_mode, ActuatorPacer, ActuatorProfile, ArbiterReq,
     ChargePhase, Controller, CvInput, DynamicsObs, EffThresholds, FailsafeCutReq, FastProto,
     FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker, KernelSafetyShadowTracker,
-    LadderMode, MinArbiter, MinVotes, OvervoltCutReq, PacerInput, StockCsvSample, StockCsvTracker,
+    LadderMode, MinArbiter, MinVotes, OvervoltCutReq, PacerInput, PpsFloorObs, StockCsvSample,
+    StockCsvTracker,
     SustainedPeakTracker, TfgGuardState, ThermalInput, ThermalState, TickObs, TrThrottleObs,
     TrThrottleTracker, VoltageCvVoter, VoteSource, COOL_ENTER_01C, COOL_EXIT_01C,
     FAILSAFE_MAX_TRIPS, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA, HIGH_R_MIN_CELL_IBAT_MA,
@@ -5339,10 +5340,10 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
 
     // 2. FastProto::Svooc 100mA quantization & overvolt pullback
     assert_eq!(FastProto::from_chgtype(14), Some(FastProto::Svooc));
-    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(7380, false, 7300), 7300);
-    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(4190, false, 7300), 4100);
-    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(450, false, 7300), 500);
-    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(250, true, 7300), 300);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(7380, false, Some(7300)), 7300);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(4190, false, Some(7300)), 4100);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(450, false, Some(7300)), 500);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(250, true, Some(7300)), 300);
     assert_eq!(
         FastProto::Svooc.overvolt_pullback(5000, false, BusMa(5000), BusMa(5000), false),
         4900
@@ -8080,15 +8081,32 @@ fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
         }
     }
 
+    let to_floor_obs = |inp: &CvInput<'_>| PpsFloorObs {
+        proto: inp.proto,
+        series: inp.series,
+        vbat: inp.vbat,
+        vbus_mv: inp.vbus_mv,
+        ibat_ibus: inp.ibat_ibus,
+        target: inp.target,
+        discharging: inp.discharging,
+        v_high_ok: inp.v_high_ok,
+        eff_setpoint: inp.eff.setpoint,
+        gauge_fresh: inp.gauge.fresh,
+        gauge_seen_fresh: inp.gauge.seen_fresh,
+        gauge_stale: inp.gauge.stale,
+        gauge_dv_mv: inp.gauge.dv_mv,
+    };
+
     // 2a. 2S: armed at tick 0, accumulates 1500ms (3 x 500ms), aligns to ibat_ibus - 100
     //     Also covers bb0!=0 (+100mV floor, e.g. vbus = 2*4448 + 100 = 8996mV <= 2*4448 + 160)!
     let mut guard = PpsVbusFloorGuard::default();
     let inp_2s = mk_cv(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8996, 1200, 890, 5000, None);
-    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // arm (elapsed=0)
+    let obs_2s = to_floor_obs(&inp_2s);
+    assert_eq!(guard.evaluate(obs_2s, 500, false, None), None); // arm (elapsed=0)
     assert!(guard.armed);
-    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // 500ms
-    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // 1000ms
-    let r2s = guard.evaluate(&inp_2s, 500, false, None); // 1500ms -> fire!
+    assert_eq!(guard.evaluate(obs_2s, 500, false, None), None); // 500ms
+    assert_eq!(guard.evaluate(obs_2s, 500, false, None), None); // 1000ms
+    let r2s = guard.evaluate(obs_2s, 500, false, None); // 1500ms -> fire!
     assert_eq!(r2s, Some(BusMa(1200 - PPS_FLOOR_RELIEF_OFFSET_CELL_MA)));
     assert!(!guard.armed, "guard must clear after issuing relief");
 
@@ -8105,20 +8123,22 @@ fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
         5000,
         None,
     );
-    assert_eq!(guard.evaluate(&inp_1s_in_db, 500, false, None), None);
+    assert_eq!(guard.evaluate(to_floor_obs(&inp_1s_in_db), 500, false, None), None);
     assert!(!guard.armed, "1S diff == 100mA bus (200mA cell) is inside deadband");
 
     let inp_1s_stuck = mk_cv(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S1, 4448, 8896, 1000, 870, 5000, None);
-    assert_eq!(guard.evaluate(&inp_1s_stuck, 500, false, None), None); // arm
+    let obs_1s_stuck = to_floor_obs(&inp_1s_stuck);
+    assert_eq!(guard.evaluate(obs_1s_stuck, 500, false, None), None); // arm
     assert_eq!(
-        guard.evaluate(&inp_1s_stuck, PPS_VBUS_FLOOR_HOLD_MS as i64, false, None),
+        guard.evaluate(obs_1s_stuck, PPS_VBUS_FLOOR_HOLD_MS as i64, false, None),
         Some(BusMa(1000 - PPS_FLOOR_RELIEF_OFFSET_CELL_MA / 2))
     );
 
     // 2c. VBUS actively dropping >= 30mV resets elapsed timer & re-anchors (not stuck!)
     let inp_hi = mk_cv(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 9020, 1200, 890, 5000, None);
-    assert_eq!(guard.evaluate(&inp_hi, 500, false, None), None); // arm @ 9020
-    assert_eq!(guard.evaluate(&inp_hi, 1000, false, None), None); // 1000ms
+    let obs_hi = to_floor_obs(&inp_hi);
+    assert_eq!(guard.evaluate(obs_hi, 500, false, None), None); // arm @ 9020
+    assert_eq!(guard.evaluate(obs_hi, 1000, false, None), None); // 1000ms
     let inp_dropped = mk_cv(
         &pjd_cfg,
         &eff_pjd,
@@ -8131,14 +8151,14 @@ fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
         5000,
         None,
     );
-    assert_eq!(guard.evaluate(&inp_dropped, 600, false, None), None); // reset!
+    assert_eq!(guard.evaluate(to_floor_obs(&inp_dropped), 600, false, None), None); // reset!
     assert_eq!(guard.elapsed_ms, 0, "actual VBUS drop >= 30mV must reset floor-stall timer");
     assert_eq!(guard.anchor_vbus_mv, 8990);
 
     // 2d. Strict gate invariants: vbat > setpoint-5, vbus > 2*vbat+160, rising_to_sp, ov_soft_cap
     guard.clear();
     let inp_near_sp = mk_cv(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4456, 8912, 1200, 890, 5000, None);
-    assert_eq!(guard.evaluate(&inp_near_sp, 2000, false, None), None);
+    assert_eq!(guard.evaluate(to_floor_obs(&inp_near_sp), 2000, false, None), None);
     assert!(!guard.armed, "must not arm within 5mV of setpoint (4456 > 4455)");
 
     let inp_vbus_headroom = mk_cv(
@@ -8153,21 +8173,21 @@ fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
         5000,
         None,
     );
-    assert_eq!(guard.evaluate(&inp_vbus_headroom, 2000, false, None), None);
+    assert_eq!(guard.evaluate(to_floor_obs(&inp_vbus_headroom), 2000, false, None), None);
     assert!(!guard.armed, "must not arm when VBUS has >160mV headroom above 2*vbat");
 
     let mut g_rise = GaugeTracker::default();
     g_rise.update_sample(CellMv(4440), CellMa(1200), CellSeries::S2, true, 10_000);
     g_rise.update_sample(CellMv(4452), CellMa(1200), CellSeries::S2, true, 11_000); // dv=+12, 4452+12>=4460
     let inp_rise = mk_cv(&pjd_cfg, &eff_pjd, &g_rise, CellSeries::S2, 4452, 8904, 1200, 890, 5000, None);
-    assert_eq!(guard.evaluate(&inp_rise, 2000, false, None), None);
+    assert_eq!(guard.evaluate(to_floor_obs(&inp_rise), 2000, false, None), None);
     assert!(!guard.armed, "must not arm on rising edge toward setpoint");
 
     // ov_soft_cap <= target blocks relief
     guard.clear();
-    assert_eq!(guard.evaluate(&inp_2s, 500, false, Some(BusMa(890))), None);
+    assert_eq!(guard.evaluate(obs_2s, 500, false, Some(BusMa(890))), None);
     assert_eq!(
-        guard.evaluate(&inp_2s, 2000, false, Some(BusMa(890))),
+        guard.evaluate(obs_2s, 2000, false, Some(BusMa(890))),
         None,
         "ov_soft_cap <= target must suppress floor relief"
     );
@@ -12430,20 +12450,20 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     //    - type=2 (2S): skips 7300 (7400->7000), prevents round-UP overshoot (9100->9000, 2400->2000)
     //    - type=3 (1S): exact cp_curr_table/2 floor (1650->1500, 2100->2000, 6400->6300)
     assert!(!VOOC_TYPE2_CURR_TABLE.contains(&7300));
-    assert_eq!(quantize_vooc_curr_ceiling_safe(7400, 10000, Some(2), CellSeries::S2), 7000);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(7500, 10000, Some(2), CellSeries::S2), 7500);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(9100, 9100, Some(2), CellSeries::S2), 9000);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(2400, 9100, Some(2), CellSeries::S2), 2000);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(1650, 8000, Some(3), CellSeries::S1), 1500);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(2100, 8000, Some(3), CellSeries::S1), 2000);
-    assert_eq!(quantize_vooc_curr_ceiling_safe(6400, 8000, Some(3), CellSeries::S1), 6300);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(7400, Some(10000), Some(2), CellSeries::S2), 7000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(7500, Some(10000), Some(2), CellSeries::S2), 7500);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(9100, Some(9100), Some(2), CellSeries::S2), 9000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(2400, Some(9100), Some(2), CellSeries::S2), 2000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(1650, Some(8000), Some(3), CellSeries::S1), 1500);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(2100, Some(8000), Some(3), CellSeries::S1), 2000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(6400, Some(8000), Some(3), CellSeries::S1), 6300);
     assert_eq!(VOOC_TYPE3_CURR_TABLE.first().copied(), Some(1000));
 
     // 2. UFCS PR=0 direct raw mA (50 mA step, NOT coarse curr_table) vs UFCS PR=1 (10 mA step, 500 mA floor)
-    assert_eq!(ActuatorProfile::UfcsLegacy.quantize(4670, false, 9100), 4650);
-    assert_eq!(ActuatorProfile::UfcsPr.quantize(4678, false, 9100), 4670);
-    assert_eq!(ActuatorProfile::UfcsPr.quantize(380, true, 9100), 500);
-    assert_eq!(ActuatorProfile::UfcsPr.quantize(300, true, 300), 300);
+    assert_eq!(ActuatorProfile::UfcsLegacy.quantize(4670, false, Some(9100)), 4650);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(4678, false, Some(9100)), 4670);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(380, true, Some(9100)), 500);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(300, true, Some(300)), 300);
 
     // 3. Non-ADSP AP-SVOOC boundary cliff hysteresis (`598 -> 500 mA` PKG110 fix):
     //    holds 600 mA up to 2 ticks when within 25 mA and <= hard_cap_ma; drops on 3rd tick,
@@ -12451,7 +12471,7 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     let mut sv_pacer = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
     let p0 = sv_pacer.commit(PacerInput {
         raw_ma: 600,
-        hard_cap_ma: 3000,
+        hard_cap_ma: Some(3000),
         cv_only: true,
         urgent_cut: false,
         now_ms: 1000,
@@ -12459,7 +12479,7 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     assert_eq!(p0.committed_ma, 600);
     let p1 = sv_pacer.commit(PacerInput {
         raw_ma: 598,
-        hard_cap_ma: 3000,
+        hard_cap_ma: Some(3000),
         cv_only: true,
         urgent_cut: false,
         now_ms: 1500,
@@ -12467,7 +12487,7 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     assert_eq!(p1.committed_ma, 600, "tick 1 near 600mA cliff must hold 600mA");
     let p2 = sv_pacer.commit(PacerInput {
         raw_ma: 595,
-        hard_cap_ma: 3000,
+        hard_cap_ma: Some(3000),
         cv_only: true,
         urgent_cut: false,
         now_ms: 2000,
@@ -12475,7 +12495,7 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     assert_eq!(p2.committed_ma, 600, "tick 2 near 600mA cliff still holds 600mA");
     let p3 = sv_pacer.commit(PacerInput {
         raw_ma: 595,
-        hard_cap_ma: 3000,
+        hard_cap_ma: Some(3000),
         cv_only: true,
         urgent_cut: false,
         now_ms: 2500,
@@ -12484,36 +12504,36 @@ fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
 
     // Cap violation or urgent_cut bypasses cliff hysteresis immediately
     let mut sv_urgent = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
-    let _ = sv_urgent.commit(PacerInput { raw_ma: 600, hard_cap_ma: 3000, cv_only: true, urgent_cut: false, now_ms: 1000 });
-    let pu = sv_urgent.commit(PacerInput { raw_ma: 595, hard_cap_ma: 580, cv_only: true, urgent_cut: false, now_ms: 1500 });
+    let _ = sv_urgent.commit(PacerInput { raw_ma: 600, hard_cap_ma: Some(3000), cv_only: true, urgent_cut: false, now_ms: 1000 });
+    let pu = sv_urgent.commit(PacerInput { raw_ma: 595, hard_cap_ma: Some(580), cv_only: true, urgent_cut: false, now_ms: 1500 });
     assert_eq!(pu.committed_ma, 500, "cliff hold must never exceed hard_cap_ma");
 
     // 4. ThirdPps 500 ms upward dwell (aligned to 500ms oplus_pps_monitor_work) + immediate downward cut bypass
     let mut pps_pacer = ActuatorPacer::new(ActuatorProfile::ThirdPps);
-    assert_eq!(pps_pacer.commit(PacerInput { raw_ma: 2000, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 2000);
+    assert_eq!(pps_pacer.commit(PacerInput { raw_ma: 2000, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 2000);
     // +200ms upward move held for 500ms monitor_work dwell
-    let pps_hold = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1200 });
+    let pps_hold = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1200 });
     assert_eq!((pps_hold.committed_ma, pps_hold.changed, pps_hold.dwell_held), (2000, false, true));
     // +500ms upward move commits
-    let pps_up = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1500 });
+    let pps_up = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1500 });
     assert_eq!((pps_up.committed_ma, pps_up.changed, pps_up.dwell_held), (2500, true, false));
     // +200ms downward cut commits immediately
-    let pps_dn = pps_pacer.commit(PacerInput { raw_ma: 2200, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1700 });
+    let pps_dn = pps_pacer.commit(PacerInput { raw_ma: 2200, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1700 });
     assert_eq!((pps_dn.committed_ma, pps_dn.changed, pps_dn.dwell_held), (2200, true, false));
 
     // 5. CoprocSvooc 2000ms initial / 6000ms steady upward AP slot pacing + immediate downward bypass
     let mut coproc_pacer = ActuatorPacer::new(ActuatorProfile::for_coproc_svooc(Some(2), CellSeries::S2));
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 5200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 5000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 5200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 5000);
     // +1000ms upward held (first slot 2000ms)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 2000 }).committed_ma, 5000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 2000 }).committed_ma, 5000);
     // +2000ms upward commits to exact table entry 6000
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 3000 }).committed_ma, 6000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 3000 }).committed_ma, 6000);
     // +4000ms steady upward held (steady slot 6000ms)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 7000 }).committed_ma, 6000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 7000 }).committed_ma, 6000);
     // +6000ms steady upward commits 7400 -> 7000 (skips 7300!)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 9000 }).committed_ma, 7000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 9000 }).committed_ma, 7000);
     // +500ms downward thermal cut commits immediately
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 4600, hard_cap_ma: 4600, cv_only: false, urgent_cut: true, now_ms: 9500 }).committed_ma, 4500);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 4600, hard_cap_ma: Some(4600), cv_only: false, urgent_cut: true, now_ms: 9500 }).committed_ma, 4500);
 
     // 6. DT-driven CP_HEADROOM on 10.5V VBUS OVP DTBO (e.g. PKB110[07] / PLF110[03] -> 9280/9350 mV)
     let mut pol_105 = test_fixture_policy("PKB110", "6.6-android15-8-4k").unwrap();
@@ -12710,7 +12730,7 @@ fn test_commit5_continuous_physics_cv_eliminates_cat_a_cat_b_deadlocks_and_prote
             min_bus_ma: 300,
             r_bus_mohm: 45,
             hits_so_far: 0,
-            gauge_fresh: true,
+            allow_step_cut: true,
         }),
         3250
     );
@@ -12824,5 +12844,463 @@ fn test_commit5_continuous_physics_cv_eliminates_cat_a_cat_b_deadlocks_and_prote
             .any(|e| matches!(e, TickEvent::Log(m) if m.contains("PPS_MOS_WD_GUARD"))),
         "expected PPS_MOS_WD_GUARD log, got {:?}",
         out_wd.events
+    );
+}
+
+#[test]
+fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs, TickEvent};
+
+    let pol = DevicePolicy::op13_baseline();
+    let cfg = Config {
+        failsafe_hold_ticks: 3,
+        gauge_rate: 1000,
+        ..Config::default_for(&pol)
+    };
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng, _) = ControlEngine::new(cfg.clone(), pol, caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(320),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_ufcs = |now_ms: u64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 80,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    let _ = eng.step_tick(&mk_ufcs(1_000, 4430, 5000));
+    let _ = eng.step_tick(&mk_ufcs(2_000, 4440, 5000));
+
+    // Tick 1: [fs_mv=4590, fs_instant=4610) -> graded pullback (~3250mA), hits=1/3.
+    let out1 = eng.step_tick(&mk_ufcs(3_000, 4595, 5000));
+    let fs1_ma = match out1.hw.control {
+        ControlOut::Active { bus_ma, .. } => bus_ma,
+        other => panic!("expected Active on FAILSAFE tick 1, got {:?}", other),
+    };
+    assert!(
+        (2500..=3400).contains(&fs1_ma),
+        "Tick 1 FAILSAFE must grade cleanly (~3250mA), got {}",
+        fs1_ma
+    );
+    assert!(out1.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("hits=1/3"))));
+    assert_eq!(eng.active().unwrap().cv.ov_episodes, 1);
+
+    // Intermediate stale ticks before `step_ms >= max(g_rate, 800) && elapsed >= 1500`:
+    // identical (vbat=4595, ibat=5000) keeps `gauge.fresh == false` -> MUST neither cut, count hits,
+    // nor inflate `ov_episodes`, while keeping the calm window refreshed during sustained overvoltage.
+    for ts in [3_500u64, 4_200u64] {
+        let out_mid = eng.step_tick(&mk_ufcs(ts, 4595, 5000));
+        let mid_ma = match out_mid.hw.control {
+            ControlOut::Active { bus_ma, .. } => bus_ma,
+            other => panic!("expected Active on intermediate stale tick {}, got {:?}", ts, other),
+        };
+        assert_eq!(
+            mid_ma, fs1_ma,
+            "intermediate stale tick {} must not blindly cut before time window",
+            ts
+        );
+        assert!(
+            !out_mid
+                .events
+                .iter()
+                .any(|e| matches!(e, TickEvent::Log(m) if m.contains("FAILSAFE vbat="))),
+            "intermediate stale tick {} must not increment FAILSAFE hits: {:?}",
+            ts,
+            out_mid.events
+        );
+        let cv = &eng.active().unwrap().cv;
+        assert_eq!(
+            cv.ov_episodes, 1,
+            "intermediate stale tick {} must not inflate ov_episodes",
+            ts
+        );
+        assert_eq!(
+            cv.post_cut_calm_until_ms,
+            ts + POST_CUT_CALM_MS,
+            "intermediate stale tick {} should keep calm window refreshed while vbat >= failsafe",
+            ts
+        );
+    }
+
+    // Tick 2 at 4600ms (step_ms=1600 >= 1000 && elapsed=1600 >= 1500, still stale fresh=0):
+    // MUST BOTH increment hits=2/3 AND actually execute 50%/floor pullback (<= derate_floor_ma)!
+    let out2 = eng.step_tick(&mk_ufcs(4_600, 4595, 5000));
+    let fs2_ma = match out2.hw.control {
+        ControlOut::Active { bus_ma, .. } => bus_ma,
+        other => panic!("expected Active on FAILSAFE tick 2, got {:?}", other),
+    };
+    assert!(
+        fs2_ma < fs1_ma && fs2_ma <= cfg.derate_floor_ma,
+        "stale Tick 2 must execute 50%/floor relief alongside hit count ({} -> {}, floor={})",
+        fs1_ma,
+        fs2_ma,
+        cfg.derate_floor_ma
+    );
+    assert!(
+        out2.events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(m) if m.contains("hits=2/3 fresh=0"))),
+        "expected stale Tick 2 hits=2/3 log, got {:?}",
+        out2.events
+    );
+    assert_eq!(eng.active().unwrap().cv.ov_episodes, 2);
+    assert!(!out2.hw.chg_disable, "hits=2/3 must not latch CHG_DISABLE yet");
+
+    // Tick 3 at 5700ms (step_ms=1100 >= 1000 && elapsed=2700 >= 1500) -> hits=3/3 latches CHG_DISABLE.
+    let out3 = eng.step_tick(&mk_ufcs(5_700, 4595, 5000));
+    assert!(out3.hw.chg_disable, "hits=3/3 must latch CHG_DISABLE");
+    assert!(
+        out3.events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(m) if m.contains("FAILSAFE latch 3 >= 3"))),
+        "expected FAILSAFE latch log, got {:?}",
+        out3.events
+    );
+}
+
+#[test]
+fn test_adsp_vooc_assist_low_ovp_cap_under_500_no_panic_and_clean_release() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs};
+
+    let mut pol = DevicePolicy::op13_baseline();
+    pol.soccp_support = true;
+    let cfg = Config::default_for(&pol);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_vooc_curr: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        ap_voocphy_known_adsp: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng, _) = ControlEngine::new(cfg, pol, caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(320),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+
+    // Step 1: Engage UFCS with BASE_MAX_VOTER = 350mA and trip instant FAILSAFE -> session.ovp_cap_ma = Some(350mA).
+    let mk_ufcs_low = |now_ms: u64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        ufcs_base_max: 350,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 70,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng.step_tick(&mk_ufcs_low(1_000, 4400, 350));
+    assert!(eng.is_engaged());
+    let out_fs = eng.step_tick(&mk_ufcs_low(2_000, 4615, 350));
+    assert!(out_fs.hw.chg_disable, "instant FAILSAFE must latch");
+
+    // Step 2: Rest below calm threshold at 0 mA for >= 5s so FailsafeLatch recovers to Idle while keeping ovp_cap_ma=350mA.
+    let _ = eng.step_tick(&mk_ufcs_low(3_000, 4300, 0));
+    let out_rec = eng.step_tick(&mk_ufcs_low(9_000, 4300, 0));
+    assert!(!out_rec.hw.chg_disable, "calm rest must recover from FailsafeLatch to Idle");
+    assert_eq!(eng.effective_cap_ma(), 350);
+
+    // Step 3: Switch same plug-in session to 100W ADSP SVOOC (`cap_current=9100 >= 500`, `effective_cap_ma()=350 < 500`):
+    // MUST NOT panic on `clamp(500, cap)` and MUST remain cleanly released (`Idle`, never emitting 500mA)!
+    let out_adsp = eng.step_tick(&TickObs {
+        now_ms: 10_000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 70,
+            vbat_mv: 4300,
+            ibat_ma: 5000,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    });
+    assert!(
+        !eng.is_adsp_assist(),
+        "effective_cap_ma() < 500 must not enter AdspVoocAssist"
+    );
+    assert!(
+        matches!(out_adsp.hw.control, ControlOut::Released { .. }),
+        "low ovp_cap_ma ADSP SVOOC must stay Released (never emit 500mA), got {:?}",
+        out_adsp.hw.control
+    );
+}
+
+#[test]
+fn test_pacer_hard_cap_some_zero_strictly_stops_all_profiles() {
+    assert_eq!(quantize_vooc_curr_ceiling_safe(5000, Some(0), Some(2), CellSeries::S2), 0);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(5000, Some(0), Some(3), CellSeries::S1), 0);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(7400, None, Some(2), CellSeries::S2), 7000);
+
+    let profiles = [
+        ActuatorProfile::for_coproc_svooc(Some(2), CellSeries::S2),
+        ActuatorProfile::for_coproc_svooc(Some(3), CellSeries::S1),
+        ActuatorProfile::UfcsLegacy,
+        ActuatorProfile::UfcsPr,
+        ActuatorProfile::ThirdPps,
+        ActuatorProfile::NonAdspSvooc,
+    ];
+    for profile in profiles {
+        assert_eq!(profile.quantize(5000, false, Some(0)), 0, "{:?} false", profile);
+        assert_eq!(profile.quantize(5000, true, Some(0)), 0, "{:?} true", profile);
+
+        let mut pacer = ActuatorPacer::new(profile);
+        let first = pacer.commit(PacerInput {
+            raw_ma: 3000,
+            hard_cap_ma: Some(5000),
+            cv_only: false,
+            urgent_cut: false,
+            now_ms: 1_000,
+        });
+        assert!(first.committed_ma >= 1000, "{:?} initial write failed", profile);
+
+        let stop = pacer.commit(PacerInput {
+            raw_ma: 3000,
+            hard_cap_ma: Some(0),
+            cv_only: true,
+            urgent_cut: false,
+            now_ms: 1_500,
+        });
+        assert_eq!(
+            stop.committed_ma, 0,
+            "{:?} with hard_cap_ma=Some(0) must strictly output 0 mA (never leak 300/500 mA)",
+            profile
+        );
+    }
+}
+
+#[test]
+fn test_commit_cut_decision_low_eff_cap_ufcs_pps_vs_svooc_floor() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs};
+
+    let pol = DevicePolicy::op13_baseline();
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        ..PlatformCaps::default()
+    };
+
+    // 1. UFCS with eff_cap = 200 mA: EMERG cut must NOT raise target back to 300 mA.
+    let cfg_ufcs = Config::default_for(&pol);
+    let (mut eng_u, _) = ControlEngine::new(cfg_ufcs, pol.clone(), caps, true);
+    let _ = eng_u.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(320),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_ufcs = |now_ms: u64, vbat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        ufcs_base_max: 200,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 60,
+            vbat_mv: vbat,
+            ibat_ma: 200,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_u.step_tick(&mk_ufcs(1_000, 4400));
+    let out_u = eng_u.step_tick(&mk_ufcs(2_000, 4575)); // > volt_max=4570 -> EMERG -> commit_cut_decision
+    assert_eq!(
+        eng_u.target_ma(),
+        200,
+        "UFCS commit_cut_decision must not inflate eff_cap=200mA up to 300mA"
+    );
+    assert!(
+        matches!(out_u.hw.control, ControlOut::Active { bus_ma: 200, .. }),
+        "UFCS Active output must obey 200mA cap, got {:?}",
+        out_u.hw.control
+    );
+
+    // 2. PPS with eff_cap = 200 mA: EMERG cut must NOT raise target back to 300 mA.
+    let cfg_pps = Config {
+        pps_cap_max: 200,
+        ..Config::default_for(&pol)
+    };
+    let (mut eng_p, _) = ControlEngine::new(cfg_pps, pol.clone(), caps, true);
+    let _ = eng_p.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(320),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_pps = |now_ms: u64, vbat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 55_000,
+        cpa_power: 55_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 8,
+            wired_online: 1,
+            wired_vbus_mv: 9000,
+            ui_soc: 60,
+            vbat_mv: vbat,
+            ibat_ma: 200,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_p.step_tick(&mk_pps(1_000, 4400));
+    let out_p = eng_p.step_tick(&mk_pps(2_000, 4565)); // > pps volt_max=4560 -> EMERG -> commit_cut_decision
+    assert_eq!(
+        eng_p.target_ma(),
+        200,
+        "PPS commit_cut_decision must not inflate eff_cap=200mA up to 300mA"
+    );
+    assert!(
+        matches!(out_p.hw.control, ControlOut::Active { bus_ma: 200, .. }),
+        "PPS Active output must obey 200mA cap, got {:?}",
+        out_p.hw.control
+    );
+
+    // 3. AP-SVOOC with normal eff_cap = 5000 mA and derate_floor_ma = 300 mA:
+    //    - EMERG/HARD_RED cut in commit_cut_decision MUST preserve the 300 mA SVOOC hardware floor
+    //      (`svooc_ibus_ma` rejects 1..299);
+    //    - KernelSafety hard-stop (0 mA) MUST bypass the 300 mA floor and cleanly release to stock.
+    let cfg_sv = Config {
+        derate_floor_ma: 300,
+        thermal_target: 300,
+        ..Config::default_for(&pol)
+    };
+    let (mut eng_s, _) = ControlEngine::new(cfg_sv, pol, caps, true);
+    let _ = eng_s.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(430),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_sv = |now_ms: u64, vbat: i64, temp: i64, ks: crate::control::thresholds::KernelSafetyParseResult| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 55_000,
+        cpa_power: 55_000,
+        cvchg_loaded: true,
+        svooc_stat: crate::control::parse_svooc_stat(
+            "1 1 1 20 73 0 10 0 1 1 435 495 500 0 1 1 80 1",
+        ),
+        kernel_safety: ks,
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 60,
+            vbat_mv: vbat,
+            ibat_ma: 400,
+            batt_temp: temp,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_s.step_tick(&mk_sv(1_000, 4400, 430, Default::default()));
+    // Drive thermal ceiling down to derate_floor_ma=300mA over hot ticks
+    for i in 1..=20u64 {
+        let _ = eng_s.step_tick(&mk_sv(1_000 + i * 2_000, 4400, 430, Default::default()));
+    }
+    let out_s = eng_s.step_tick(&mk_sv(45_000, 4575, 430, Default::default())); // EMERG -> commit_cut_decision
+    assert_eq!(
+        eng_s.target_ma(),
+        300,
+        "SVOOC commit_cut_decision must preserve 300mA hardware floor when eff_cap>=300"
+    );
+    assert!(
+        matches!(out_s.hw.control, ControlOut::Active { bus_ma: 300, .. }),
+        "SVOOC Active output must stay at 300mA hardware floor, got {:?}",
+        out_s.hw.control
+    );
+
+    let ks_stop = crate::control::parse_kernel_safety_votes(
+        "VOOC_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n",
+    );
+    assert!(ks_stop.vote.as_ref().is_some_and(|v| v.hard_stop));
+    let out_ks = eng_s.step_tick(&mk_sv(46_000, 4575, 430, ks_stop));
+    assert_eq!(eng_s.target_ma(), 0, "KernelSafety=0 must bypass SVOOC 300mA floor");
+    assert!(
+        matches!(out_ks.hw.control, ControlOut::Released { .. }),
+        "SVOOC KernelSafety=0 must release cleanly to stock, got {:?}",
+        out_ks.hw.control
     );
 }

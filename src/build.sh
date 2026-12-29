@@ -324,12 +324,13 @@ verify_rust_arch_invariants() {
         "$REPO_ROOT/src/rust/control/arbiter.rs"
         "$REPO_ROOT/src/rust/control/pacer.rs"
         "$REPO_ROOT/src/rust/control/thermal.rs"
+        "$REPO_ROOT/src/rust/control/oem_plant.rs"
         "$REPO_ROOT/src/rust/uv_unlock/policy.rs"
     )
     local f hits
     for f in "${pure_files[@]}"; do
         [ -f "$f" ] || continue
-        hits="$(sed 's|//.*||' "$f" | grep -nE '\b(std::fs|std::thread|std::process|SysEnv)\b|\b(now_ms|vset|cv_set)[[:space:]]*\(|\b(println|eprintln)!' || true)"
+        hits="$(sed 's|//.*||' "$f" | grep -nE '\b(std::fs|std::thread|std::process|std::env|std::io|SysEnv|SystemTime)\b|Instant::now\b|\b(now_ms|vset|cv_set)[[:space:]]*\(|\b(println|eprintln|print|eprint)!' || true)"
         if [ -n "$hits" ]; then
             echo "架构门禁失败: 纯决策模块 $(basename "$f") 禁止 I/O / 时钟 / SysEnv 依赖:" >&2
             printf '%s\n' "$hits" >&2

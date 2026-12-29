@@ -10,7 +10,8 @@
 use crate::config::Config;
 use crate::control::arbiter::{ArbiterReq, MinArbiter, MinVotes, VoteSource};
 use crate::control::proto::{
-    pps_floor_stall_min_target, FastProto, PpsVbusFloorGuard, PPS_STOP_BRAKE_CELL_MA,
+    is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FastProto, PpsFloorObs, PpsVbusFloorGuard,
+    PPS_STOP_BRAKE_CELL_MA,
 };
 use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds};
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
@@ -47,8 +48,6 @@ pub const MAX_LEAD_1S_MA: i64 = 350;
 pub const MAX_LEAD_2S_MA: i64 = 600;
 
 /// 11V-bus direct-charge CP VBUS headroom guardrails.
-pub const CP_VBUS_VALID_MIN_MV: i64 = 6500;
-pub const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
 pub const CP_VBUS_WARN_MV: i64 = 9780;
 #[cfg(test)]
 pub const CP_VBUS_SOFT_MAX_MV: i64 = 9850;
@@ -63,11 +62,6 @@ pub const HW_TRIP_SPIKE_MAX_MV: i64 = 12_500;
 pub const HW_TRIP_COLLAPSE_WINDOW_MS: u64 = 4500;
 pub const HW_TRIP_MIN_PRE_IBUS_MA: i64 = 1500;
 pub const HW_TRIP_DERATE_PCT: i64 = 85;
-
-/// True when `vbus_mv` sits inside the active 11V direct-charge operating band (6.5V..10.4V).
-pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
-    vbus_mv >= CP_VBUS_VALID_MIN_MV && vbus_mv < CP_VBUS_VALID_MAX_MV
-}
 
 #[cfg(test)]
 pub const fn cp_vbus_headroom_bounds() -> (i64, i64) {
@@ -770,10 +764,26 @@ impl VoltageCvVoter {
         // ---- 3. PPS VBUS-floor stall deadband realignment (Issue #17 dual-branch guard) ----
         // Checked before normal upward steps so a pinned 2*vbat (+100mV) floor jumps directly into
         // the kernel deadband (`ibat - 100mA`) at 1.5s, beating OEM's 6th-tick (3.0s) IBAT_OVER exit.
-        if let Some(relief) = self
-            .pps_floor
-            .evaluate(inp, dt_ms, vbus_hold_raise, self.ov_soft_cap)
-        {
+        if let Some(relief) = self.pps_floor.evaluate(
+            PpsFloorObs {
+                proto: inp.proto,
+                series: inp.series,
+                vbat: inp.vbat,
+                vbus_mv: inp.vbus_mv,
+                ibat_ibus: inp.ibat_ibus,
+                target: inp.target,
+                discharging: inp.discharging,
+                v_high_ok: inp.v_high_ok,
+                eff_setpoint: eff.setpoint,
+                gauge_fresh: g.fresh,
+                gauge_seen_fresh: g.seen_fresh,
+                gauge_stale: g.stale,
+                gauge_dv_mv: g.dv_mv,
+            },
+            dt_ms,
+            vbus_hold_raise,
+            self.ov_soft_cap,
+        ) {
             return (relief, 0, true, false, true);
         }
 

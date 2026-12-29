@@ -20,11 +20,11 @@ pub enum VoteSource {
     KernelSafety,
     Failsafe,
     CpHeadroom,
+    Cap,
     TfgProtect,
     Thermal,
     OverVoltCut,
     VoltageCv,
-    Cap,
 }
 
 impl VoteSource {
@@ -33,11 +33,11 @@ impl VoteSource {
             VoteSource::KernelSafety => "KERNEL_SAFETY",
             VoteSource::Failsafe => "FAILSAFE",
             VoteSource::CpHeadroom => "CP_HEADROOM",
+            VoteSource::Cap => "CAP",
             VoteSource::TfgProtect => "TFG_PROTECT",
             VoteSource::Thermal => "THERMAL",
             VoteSource::OverVoltCut => "OVERVOLT_CUT",
             VoteSource::VoltageCv => "VOLTAGE_CV",
-            VoteSource::Cap => "CAP",
         }
     }
 }

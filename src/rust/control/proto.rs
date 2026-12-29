@@ -3,9 +3,17 @@
 // Owns every protocol-specific rule: current actuator channel, VBUS thresholds, polling cadence,
 // graded FAILSAFE pullback, overvolt pullback floor, and dual-branch PPS VBUS-floor stall guard.
 
-use crate::control::pid::{is_cp_vbus_in_11v_band, CvInput};
 use crate::control::thresholds::EffThresholds;
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
+
+/// 11V-bus direct-charge CP VBUS valid operating band (6.5V..10.4V).
+pub const CP_VBUS_VALID_MIN_MV: i64 = 6500;
+pub const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
+
+/// True when `vbus_mv` sits inside the active 11V direct-charge operating band (6.5V..10.4V).
+pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
+    vbus_mv >= CP_VBUS_VALID_MIN_MV && vbus_mv < CP_VBUS_VALID_MAX_MV
+}
 
 /// OEM `oplus_third_pps_target_voltage_check` dual-branch (`bb0==0` & `bb0!=0`) parameters:
 /// - `bb0 == 0`: `vbus_min = vbat * batt_num * ratio`, fixed `200 mA` tol, `ABNORMAL_CURR = 100 mA`.
@@ -61,7 +69,9 @@ pub struct FailsafeCutReq {
     pub min_bus_ma: i64,
     pub r_bus_mohm: i64,
     pub hits_so_far: i64,
-    pub gauge_fresh: bool,
+    /// True when the current tick is eligible to advance FAILSAFE step-down (Tick 1, fresh >= 500ms,
+    /// stale fallback window reached, or instant overvoltage), keeping step-down and hit counting in sync.
+    pub allow_step_cut: bool,
 }
 
 /// Supported direct high-voltage fast-charging protocols managed by `cvchg`.
@@ -263,7 +273,8 @@ impl FastProto {
     /// Graded live FAILSAFE step-down target when `vbat >= cfg.failsafe`:
     /// - Tick 1 (`hits_so_far == 0`): physics-graded pullback (`max(35% base, 45 mV / R_bus)`),
     ///   never cliff-slamming to `910 mA` on a single transient spike (fixes GH #21 & PLC110 R4).
-    /// - Tick 2+ (`hits_so_far >= 1`): aggressive pullback (`min(50% base, derate_floor_ma)`) on fresh ticks.
+    /// - Tick 2+ (`hits_so_far >= 1`): aggressive pullback (`min(50% base, derate_floor_ma)`) whenever
+    ///   `allow_step_cut` is true (synchronized with hit counting so stale ticks never count without cutting).
     pub fn failsafe_cut_target(self, req: FailsafeCutReq) -> i64 {
         let min_bus = req.min_bus_ma.max(300);
         let base = if !req.discharging && req.ibat_ibus > 0 {
@@ -282,7 +293,7 @@ impl FastProto {
             return req.cur_target.min(cut).max(min_bus);
         }
 
-        if !req.gauge_fresh {
+        if !req.allow_step_cut {
             return req.cur_target;
         }
         let half = (base / 2).max(min_bus);
@@ -338,6 +349,24 @@ pub fn pps_floor_stall_min_target(
     Some(floor)
 }
 
+/// Decoupled observation for `PpsVbusFloorGuard::evaluate` (breaks `proto ↔ pid` cycle).
+#[derive(Clone, Copy, Debug)]
+pub struct PpsFloorObs {
+    pub proto: FastProto,
+    pub series: CellSeries,
+    pub vbat: CellMv,
+    pub vbus_mv: i64,
+    pub ibat_ibus: BusMa,
+    pub target: BusMa,
+    pub discharging: bool,
+    pub v_high_ok: bool,
+    pub eff_setpoint: i64,
+    pub gauge_fresh: bool,
+    pub gauge_seen_fresh: bool,
+    pub gauge_stale: bool,
+    pub gauge_dv_mv: i64,
+}
+
 /// PPS-only VBUS-floor deadlock relief guard covering both OEM `bb0==0` (`2*vbat`, `±200 mA`) and
 /// `bb0!=0` (`2*vbat + 100 mV`, `[0xbf9]` `±100/±200 mA`) branches.
 /// Detects when `oplus_third_pps_target_voltage_check` is stuck refusing `-40 mV` drops at `vbus_min`
@@ -359,30 +388,31 @@ impl PpsVbusFloorGuard {
 
     pub fn evaluate(
         &mut self,
-        inp: &CvInput<'_>,
+        obs: PpsFloorObs,
         dt_ms: i64,
         vbus_hold_raise: bool,
         ov_soft_cap: Option<BusMa>,
     ) -> Option<BusMa> {
-        let vbat = inp.vbat.0;
-        let g = inp.gauge;
-        let rising_to_sp = g.fresh && g.dv_mv >= 8 && vbat + g.dv_mv >= inp.eff.setpoint;
-        let deadband_bus = inp
+        let vbat = obs.vbat.0;
+        let rising_to_sp = obs.gauge_fresh
+            && obs.gauge_dv_mv >= 8
+            && vbat + obs.gauge_dv_mv >= obs.eff_setpoint;
+        let deadband_bus = obs
             .series
-            .cell_to_bus(CellMa(PPS_KERNEL_DEADBAND_CELL_MA), inp.v_high_ok)
+            .cell_to_bus(CellMa(PPS_KERNEL_DEADBAND_CELL_MA), obs.v_high_ok)
             .0;
-        let vbus_near_floor = is_cp_vbus_in_11v_band(inp.vbus_mv)
-            && inp.vbus_mv <= vbat.saturating_mul(2) + PPS_VBUS_FLOOR_MARGIN_MV;
-        let qualifying = inp.proto == FastProto::Pps
-            && inp.v_high_ok
-            && !inp.discharging
-            && g.seen_fresh
-            && !g.stale
+        let vbus_near_floor = is_cp_vbus_in_11v_band(obs.vbus_mv)
+            && obs.vbus_mv <= vbat.saturating_mul(2) + PPS_VBUS_FLOOR_MARGIN_MV;
+        let qualifying = obs.proto == FastProto::Pps
+            && obs.v_high_ok
+            && !obs.discharging
+            && obs.gauge_seen_fresh
+            && !obs.gauge_stale
             && !vbus_hold_raise
-            && vbat <= inp.eff.setpoint - 5
+            && vbat <= obs.eff_setpoint - 5
             && !rising_to_sp
             && vbus_near_floor
-            && inp.ibat_ibus.0 - inp.target.0 > deadband_bus;
+            && obs.ibat_ibus.0 - obs.target.0 > deadband_bus;
         if !qualifying {
             self.clear();
             return None;
@@ -391,30 +421,30 @@ impl PpsVbusFloorGuard {
         if !self.armed {
             self.armed = true;
             self.elapsed_ms = 0;
-            self.anchor_vbus_mv = inp.vbus_mv;
+            self.anchor_vbus_mv = obs.vbus_mv;
             return None;
         }
-        if self.anchor_vbus_mv - inp.vbus_mv >= PPS_VBUS_FLOOR_DROP_RESET_MV {
+        if self.anchor_vbus_mv - obs.vbus_mv >= PPS_VBUS_FLOOR_DROP_RESET_MV {
             // Kernel is actively stepping VBUS down; re-anchor and keep waiting.
             self.elapsed_ms = 0;
-            self.anchor_vbus_mv = inp.vbus_mv;
+            self.anchor_vbus_mv = obs.vbus_mv;
             return None;
         }
-        self.anchor_vbus_mv = self.anchor_vbus_mv.max(inp.vbus_mv);
+        self.anchor_vbus_mv = self.anchor_vbus_mv.max(obs.vbus_mv);
         self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms.max(1) as u64);
         if self.elapsed_ms < PPS_VBUS_FLOOR_HOLD_MS {
             return None;
         }
 
-        let offset_bus = inp
+        let offset_bus = obs
             .series
-            .cell_to_bus(CellMa(PPS_FLOOR_RELIEF_OFFSET_CELL_MA), inp.v_high_ok)
+            .cell_to_bus(CellMa(PPS_FLOOR_RELIEF_OFFSET_CELL_MA), obs.v_high_ok)
             .0;
-        let mut relief = (inp.ibat_ibus.0 - offset_bus).max(300);
+        let mut relief = (obs.ibat_ibus.0 - offset_bus).max(300);
         if let Some(sc) = ov_soft_cap {
             relief = relief.min(sc.0);
         }
         self.clear();
-        (relief > inp.target.0).then_some(BusMa(relief))
+        (relief > obs.target.0).then_some(BusMa(relief))
     }
 }

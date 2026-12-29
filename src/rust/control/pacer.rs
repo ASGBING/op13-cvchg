@@ -4,8 +4,8 @@
 // Verified against 15-model OPlus `oplus_chg_v2.ko` / `ufcs_class.ko` disassembly:
 // - UFCS PR=0 (`UFCS_CURR`): takes raw mA directly (no `curr_table` quantization); `+50 mA` step, `200 ms` cadence.
 // - UFCS PR=1 (`UFCS_CURR`): `ufcs_pr_set_pdo` clamps floor `>= 500 mA`; wire `ufcs_class.ko` uses `10 mA` unit, `200 ms` cadence.
-// - Third-party PPS (`PPS_CURR`): PD APDO `50 mA` wire granularity; `1000 ms` upward dwell (2x `500 ms` `oplus_pps_monitor_work`
-//   ticks so `prev_curr == target_curr` holds across `±40 mV` VBUS regulation); downward/urgent cuts bypass dwell immediately.
+// - Third-party PPS (`PPS_CURR`): `oplus_pps_curr_vote_callback` passes raw `1 mA` directly (with `50 mA` PD APDO
+//   wire / `25 mA` fine CV step); `500 ms` upward dwell aligns to `oplus_pps_monitor_work`, while downward/urgent cuts bypass dwell immediately.
 // - Non-ADSP AP-SVOOC (`svooc_ibus_ma`): `100 mA` bus steps (`ASK_CURRENT_LEVEL`), `500 ms` cadence, with cap-bounded
 //   boundary cliff hysteresis (prevents `598 -> 500 mA` truncation cliffs without ever exceeding thermal/safety caps).
 // - ADSP/SOCCP SVOOC (`VOOC_CURR`): `oplus_vooc_curr_vote_callback` performs CEILING (round-UP, `w19 < entry + 1`) lookup
@@ -51,15 +51,17 @@ pub const fn vooc_curr_table_for(table_type: Option<u32>, series: CellSeries) ->
 /// Ceiling-safe floor quantization for ADSP/SOCCP `VOOC_CURR`:
 /// snaps DOWN to the largest exact table entry `<= min(desired_ma, cap_ma)` so kernel
 /// `oplus_vooc_curr_vote_callback` (`w19 < entry + 1`) NEVER rounds UP above the intended limit.
+/// `cap_ma = None` means unbounded; `cap_ma = Some(0)` means hard-stop `0 mA`.
 pub fn quantize_vooc_curr_ceiling_safe(
     desired_ma: i64,
-    cap_ma: i64,
+    cap_ma: Option<i64>,
     table_type: Option<u32>,
     series: CellSeries,
 ) -> i64 {
+    let cap_opt = cap_ma.map(|c| c.max(0));
     let mut target = desired_ma.max(0);
-    if cap_ma > 0 {
-        target = target.min(cap_ma);
+    if let Some(cap) = cap_opt {
+        target = target.min(cap);
     }
     if target == 0 {
         return 0;
@@ -75,8 +77,8 @@ pub fn quantize_vooc_curr_ceiling_safe(
     }
     if best > 0 {
         best
-    } else if cap_ma > 0 {
-        table[0].min(cap_ma)
+    } else if let Some(cap) = cap_opt {
+        table[0].min(cap)
     } else {
         table[0]
     }
@@ -143,10 +145,14 @@ impl ActuatorProfile {
     }
 
     /// Quantize a raw bus-current request into a hardware-exact command `<= hard_cap_ma`.
-    pub fn quantize(self, raw_ma: i64, cv_only: bool, hard_cap_ma: i64) -> i64 {
+    /// `hard_cap_ma = None` means unbounded; `Some(0)` strictly enforces hard-stop `0 mA`.
+    pub fn quantize(self, raw_ma: i64, cv_only: bool, hard_cap_ma: Option<i64>) -> i64 {
+        let cap_opt = hard_cap_ma.map(|c| c.max(0));
         let mut ma = raw_ma.max(0);
-        if hard_cap_ma > 0 && ma > hard_cap_ma {
-            ma = hard_cap_ma;
+        if let Some(cap) = cap_opt {
+            if ma > cap {
+                ma = cap;
+            }
         }
         if ma == 0 {
             return 0;
@@ -156,8 +162,10 @@ impl ActuatorProfile {
             Self::UfcsLegacy | Self::NonAdspSvooc => {
                 let step = self.step_ma();
                 let mut min_u = if cv_only { 300 } else { 500 };
-                if hard_cap_ma > 0 && min_u > hard_cap_ma {
-                    min_u = (hard_cap_ma / step) * step;
+                if let Some(cap) = cap_opt {
+                    if min_u > cap {
+                        min_u = (cap / step) * step;
+                    }
                 }
                 let q = (ma / step) * step;
                 q.max(min_u)
@@ -167,14 +175,16 @@ impl ActuatorProfile {
                 // Respect hard_cap_ma < 500 only when safety/cap explicitly forces lower.
                 let step = self.step_ma();
                 let mut min_u = 500;
-                if hard_cap_ma > 0 && min_u > hard_cap_ma {
-                    min_u = (hard_cap_ma / step) * step;
+                if let Some(cap) = cap_opt {
+                    if min_u > cap {
+                        min_u = (cap / step) * step;
+                    }
                 }
                 let q = (ma / step) * step;
                 q.max(min_u)
             }
             Self::CoprocSvooc { table_type, series } => {
-                quantize_vooc_curr_ceiling_safe(ma, hard_cap_ma, table_type, series)
+                quantize_vooc_curr_ceiling_safe(ma, cap_opt, table_type, series)
             }
         }
     }
@@ -184,8 +194,9 @@ impl ActuatorProfile {
 #[derive(Clone, Copy, Debug)]
 pub struct PacerInput {
     pub raw_ma: i64,
-    /// Hard safety/thermal/protocol ceiling (0 = unbounded). Boundary hysteresis NEVER exceeds this.
-    pub hard_cap_ma: i64,
+    /// Hard safety/thermal/protocol ceiling (`None` = unbounded, `Some(0)` = hard-stop `0 mA`).
+    /// Boundary hysteresis NEVER exceeds this.
+    pub hard_cap_ma: Option<i64>,
     pub cv_only: bool,
     /// True on emergency/overvolt/CP/safety cuts or forced writes: bypasses both cliff hysteresis and dwell.
     pub urgent_cut: bool,
@@ -247,7 +258,7 @@ impl ActuatorPacer {
         //    Never fires on urgent cuts and never allows committed_ma > hard_cap_ma.
         if matches!(self.profile, ActuatorProfile::NonAdspSvooc) {
             if let Some(prev) = self.committed_ma {
-                let cap_ok = inp.hard_cap_ma <= 0 || prev <= inp.hard_cap_ma;
+                let cap_ok = !inp.hard_cap_ma.is_some_and(|cap| prev > cap.max(0));
                 let near_cliff = !inp.urgent_cut
                     && prev > 0
                     && q < prev

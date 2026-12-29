@@ -11,12 +11,13 @@ pub use crate::control::contract::{
 };
 use crate::control::pacer::{ActuatorPacer, ActuatorProfile, PacerInput};
 use crate::control::pid::{
-    is_cp_vbus_in_11v_band, CvInput, DynamicsObs, GaugeTracker, HwTripObs, VoltageCvVoter,
-    CP_VBUS_CUT_MIN_INTERVAL_MS, CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV, HW_TRIP_DERATE_PCT,
-    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
+    CvInput, DynamicsObs, GaugeTracker, HwTripObs, VoltageCvVoter, CP_VBUS_CUT_MIN_INTERVAL_MS,
+    CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV, HW_TRIP_DERATE_PCT, LOW_TEMP_HOLD_01C,
+    LOW_TEMP_RESUME_01C,
 };
 use crate::control::proto::{
-    pps_floor_stall_min_target, FailsafeCutReq, FastProto, TimerResetStrategy,
+    is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FailsafeCutReq, FastProto,
+    TimerResetStrategy,
 };
 use crate::control::thermal::{
     update_cool_mode, TfgGuardState, ThermalInput, ThermalState,
@@ -710,15 +711,11 @@ impl ControlEngine {
 
         let (control, svooc_hard_stopped) = match &self.phase {
             ChargePhase::Active(a) => {
-                let q_cap = if a.last_win_voter == Some(VoteSource::KernelSafety) {
-                    if eff_cap > 0 {
-                        eff_cap.min(a.target.0.max(0))
-                    } else {
-                        a.target.0.max(0)
-                    }
-                } else {
-                    eff_cap
-                };
+                let mut q_cap = (eff_cap > 0).then_some(eff_cap);
+                if a.last_win_voter == Some(VoteSource::KernelSafety) {
+                    let ks_cap = a.target.0.max(0);
+                    q_cap = Some(q_cap.map_or(ks_cap, |c| c.min(ks_cap)));
+                }
                 let in_cv = self.is_in_cv_zone();
                 let bus_ma = a.pacer.committed_ma().unwrap_or_else(|| {
                     a.pacer.profile().quantize(a.target.0, in_cv, q_cap)
@@ -933,21 +930,13 @@ impl ControlEngine {
         let in_cv = self.is_in_cv_zone();
         if !has_timer_reset {
             if let ChargePhase::Active(a) = &mut self.phase {
-                let mut hard_cap = eff_cap;
+                let mut hard_cap = (eff_cap > 0).then_some(eff_cap);
                 if a.ceiling.0 > 0 {
-                    hard_cap = if hard_cap > 0 {
-                        hard_cap.min(a.ceiling.0)
-                    } else {
-                        a.ceiling.0
-                    };
+                    hard_cap = Some(hard_cap.map_or(a.ceiling.0, |c| c.min(a.ceiling.0)));
                 }
                 if a.last_win_voter == Some(VoteSource::KernelSafety) {
                     let ks_cap = a.target.0.max(0);
-                    hard_cap = if hard_cap > 0 {
-                        hard_cap.min(ks_cap)
-                    } else {
-                        ks_cap
-                    };
+                    hard_cap = Some(hard_cap.map_or(ks_cap, |c| c.min(ks_cap)));
                 }
                 let urgent_cut = force_write
                     || matches!(
@@ -1892,6 +1881,13 @@ impl ControlEngine {
             a.failsafe_trip_ibus = if !dis && ibus > 0 { ibus } else { a.target.0 };
         }
         let r_bus = a.cv.dcir.r_bus_mohm(series, v_high, cool_mode);
+        let fs_instant = (fs_mv + 25).min(4610);
+        let step_ms = now.saturating_sub(a.failsafe_last_hit_ms);
+        let elapsed = now.saturating_sub(a.failsafe_since_ms);
+        let due_step = vbat >= fs_instant
+            || a.failsafe_hits == 0
+            || (a.gauge.fresh && step_ms >= 500)
+            || (step_ms >= (g_rate as u64).max(800) && elapsed >= 1500);
         let raw_cut = a.proto.failsafe_cut_target(FailsafeCutReq {
             cur_target: a.target.0,
             ibat_ibus: ibus,
@@ -1900,7 +1896,7 @@ impl ControlEngine {
             min_bus_ma: a.proto.min_regulated_bus_ma(has_ufcs_pr),
             r_bus_mohm: r_bus,
             hits_so_far: a.failsafe_hits,
-            gauge_fresh: a.gauge.fresh,
+            allow_step_cut: due_step,
         });
         let dec = MinArbiter::arbitrate(ArbiterReq {
             votes: MinVotes {
@@ -1917,9 +1913,8 @@ impl ControlEngine {
         let new_tgt = dec.target.0;
         a.target = BusMa(new_tgt);
         a.last_win_voter = Some(dec.win_voter);
-        a.cv.record_protection_cut(a.target, true, now);
+        a.cv.record_protection_cut(a.target, due_step, now);
 
-        let fs_instant = (fs_mv + 25).min(4610);
         let mut counted = false;
         if vbat >= fs_instant {
             a.failsafe_hits = hold_ticks;
@@ -1933,14 +1928,10 @@ impl ControlEngine {
             a.failsafe_since_ms = now;
             a.failsafe_last_hit_ms = now;
             counted = true;
-        } else {
-            let step_ms = now.saturating_sub(a.failsafe_last_hit_ms);
-            let elapsed = now.saturating_sub(a.failsafe_since_ms);
-            if (a.gauge.fresh && step_ms >= 500) || (step_ms >= (g_rate as u64).max(800) && elapsed >= 1500) {
-                a.failsafe_hits += 1;
-                a.failsafe_last_hit_ms = now;
-                counted = true;
-            }
+        } else if due_step {
+            a.failsafe_hits += 1;
+            a.failsafe_last_hit_ms = now;
+            counted = true;
         }
         let (hits, fresh, trip_ibus) = (a.failsafe_hits, a.gauge.fresh, a.failsafe_trip_ibus);
 
@@ -2939,8 +2930,8 @@ impl ControlEngine {
         None
     }
 
-    /// Unified unconditional `MinArbiter` arbitration, `SoftRatchet` latch & logging pipeline
-    /// for all emergency/protection cuts (`EMERG`, `HARD_RED`, `HW_TRIP_DERATE`, `CP_HEADROOM`).
+    /// Unified unconditional `MinArbiter` arbitration, recovering `ov_soft_cap`/calm window & logging
+    /// pipeline for all emergency/protection cuts (`EMERG`, `HARD_RED`, `HW_TRIP_DERATE`, `CP_HEADROOM`).
     fn commit_cut_decision(
         &mut self,
         obs: &TickObs,
@@ -2948,7 +2939,10 @@ impl ControlEngine {
         req: CutRequest,
     ) -> TickOutput {
         let now = obs.now_ms;
-        let last_wr = self.active().expect("active").last_written;
+        let (last_wr, proto_min) = {
+            let a = self.active().expect("active");
+            (a.last_written, a.proto.min_active_bus_ma())
+        };
         let (cp_headroom, overvolt_cut) = match req.kind {
             CutKind::CpHeadroom => (Some(req.cut_target), None),
             CutKind::Emerg { .. } | CutKind::HardRed | CutKind::HwTrip => {
@@ -2961,10 +2955,10 @@ impl ControlEngine {
                 failsafe: None,
                 cp_headroom,
                 tfg_protect: req.tfg_protect,
-                thermal: Some(BusMa(req.ceiling.0.max(300))),
+                thermal: Some(BusMa(req.ceiling.0.max(0))),
                 overvolt_cut,
                 voltage_cv: None,
-                cap: Some(BusMa(req.eff_cap.max(300))),
+                cap: (req.eff_cap > 0).then_some(BusMa(req.eff_cap)),
             },
             adjust: -1,
             wants_write: true,
@@ -2973,10 +2967,12 @@ impl ControlEngine {
         });
         let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
             BusMa(dec.target.0.max(0))
-        } else if matches!(req.kind, CutKind::Emerg { .. }) {
-            BusMa(dec.target.0.max(300))
         } else {
-            BusMa(dec.target.0.max(300).min(req.eff_cap.max(300)))
+            let mut ma = dec.target.0.max(proto_min);
+            if req.eff_cap > 0 {
+                ma = ma.min(req.eff_cap);
+            }
+            BusMa(ma)
         };
         let (episodes, soft_cap) = {
             let a = self.active_mut().expect("active");
@@ -3050,13 +3046,14 @@ impl ControlEngine {
         let now = obs.now_ms;
         let temp = self.batt.batt_temp;
 
-        if !self.v_high_ok() || !self.cap_valid || self.cap_current < 500 {
+        let eff_cap = self.effective_cap_ma();
+        if !self.v_high_ok() || !self.cap_valid || self.cap_current < 500 || eff_cap < 500 {
             if self.is_adsp_assist() {
                 Self::log(
                     &mut ev,
                     format!(
-                        "ADSP_VOOC_ASSIST release (vbus={} cap_valid={} cap={})",
-                        self.batt.wired_vbus_mv, self.cap_valid, self.cap_current
+                        "ADSP_VOOC_ASSIST release (vbus={} cap_valid={} cap={} eff_cap={})",
+                        self.batt.wired_vbus_mv, self.cap_valid, self.cap_current, eff_cap
                     ),
                 );
                 self.enter_phase(ChargePhase::Idle, false);
@@ -3099,9 +3096,10 @@ impl ControlEngine {
             self.session.csv_tail.arm();
         }
 
-        let cap = self.effective_cap_ma();
+        let cap = eff_cap;
         let ibat_ibus = self.ibat_ibus();
-        let floor = self.cfg.derate_floor_ma.clamp(500, cap);
+        let lo = 500.min(cap.max(0));
+        let floor = self.cfg.derate_floor_ma.clamp(lo, cap.max(lo));
         let eff_tgt = self.cfg.effective_thermal_target(self.session.night_active);
         if !self.batt.discharging {
             self.session.thermal.anchor_headroom(
@@ -3145,9 +3143,14 @@ impl ControlEngine {
         let vooc_ma = if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
             let prev = adsp.pacer.committed_ma().unwrap_or(i64::MAX);
             let urgent_cut = ks_limit.is_some() || raw_dec.target.0 < prev;
+            let raw_ma = if hard_cap < 500 {
+                raw_dec.target.0.clamp(0, hard_cap)
+            } else {
+                raw_dec.target.0.clamp(500, hard_cap)
+            };
             let pd = adsp.pacer.commit(PacerInput {
-                raw_ma: raw_dec.target.0.max(500).min(hard_cap.max(500)),
-                hard_cap_ma: hard_cap,
+                raw_ma,
+                hard_cap_ma: Some(hard_cap),
                 cv_only: false,
                 urgent_cut,
                 now_ms: now,

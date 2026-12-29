@@ -2391,8 +2391,8 @@ fn sim_24_1s_aging_high_path_r_svooc_cp_headroom_and_hw_trip_convergence() {
     assert!(rep_a.end_soc >= 42, "must sustain smooth ~50W charging, got {}%", rep_a.end_soc);
 
     // Part B: Unknown / tighter CP hardware OVP at 9.65V (below proactive 9.85V vbus_soft_max).
-    // HwTripDetector must catch the 11V rail spike + 0V collapse, derate immediately via SoftRatchet,
-    // and converge cleanly within <= 2 hardware trips instead of oscillating 24 times!
+    // HwTripDetector must catch the 11V rail spike + 0V collapse, derate immediately via recovering
+    // ov_soft_cap + bounded calm window, and converge cleanly within <= 2 hardware trips instead of oscillating 24 times!
     let mut sc_b = sc_a;
     sc_b.cp_vbus_ovp_mv = 9650.0;
     let rep_b = run_closed_loop_sim(&sc_b);
@@ -2413,8 +2413,8 @@ fn sim_24_1s_aging_high_path_r_svooc_cp_headroom_and_hw_trip_convergence() {
 #[test]
 fn sim_25_2s_ufcs_11v_spike_collapse_derates_without_secondary_failsafe() {
     // Models GT7Pro 2S UFCS cold/high-R 11V open-circuit rail spike + partial collapse (~7V, ~0A):
-    // HwTripDetector must catch the spike+collapse, derate immediately, and keep ir_drop_hold active
-    // so recovery does not blindly overshoot into FAILSAFE.
+    // HwTripDetector must catch the spike+collapse, derate immediately, and keep recovering
+    // ov_soft_cap + bounded calm window active so recovery does not blindly overshoot into FAILSAFE.
     let mut sc = SimScenario::base_op13(15, 100_000);
     sc.start_soc = 56.0;
     sc.start_temp_01c = 200.0;
@@ -2437,7 +2437,7 @@ fn sim_25_2s_ufcs_11v_spike_collapse_derates_without_secondary_failsafe() {
     );
     assert_eq!(
         rep.failsafe_events, 0,
-        "HwTrip derate + ir_drop_hold must prevent secondary FAILSAFE overshoot, rep={:?}",
+        "HwTrip derate + ov_soft_cap/calm window must prevent secondary FAILSAFE overshoot, rep={:?}",
         rep
     );
     assert_eq!(rep.failsafe_latches, 0);

@@ -1167,7 +1167,7 @@ pub enum FullTermOutcome {
     None,
     /// Primary cutoff: `ui_soc >= term_soc && !discharging && ibat_ibus <= term_curr` for `term_count` ticks.
     Primary,
-    /// Fallback anti-hang tail handover: `cv_only && ui_soc >= 98 && !discharging && vbat >= setpoint - 15 && ibat_ibus <= 350` for >=30s.
+    /// Fallback anti-hang tail handover: `cv_only && ui_soc >= 98 && !discharging && vbat >= setpoint - 15 && ibat_ibus <= tail_max_ibus_ma` (`350 mA` default, `550 mA` on UFCS PR=1) for >=30s.
     TailFallback { duration_ms: u64 },
 }
 
