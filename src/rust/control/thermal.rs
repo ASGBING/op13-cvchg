@@ -11,8 +11,23 @@ use crate::units::{BusMa, Temp01C};
 pub const TFG_SOFT_START_01C: i64 = 720;
 pub const TFG_TARGET_01C: i64 = 750;
 pub const TFG_HARD_BACKOFF_01C: i64 = 775;
+/// Immediate floor-cut threshold (`78.5°C`), strictly ahead of OEM `80.0°C` `TFG_VOTER` cutoff.
+pub const TFG_HARD_FLOOR_01C: i64 = 785;
 pub const TFG_RELEASE_01C: i64 = 700;
 pub const TFG_STALE_MS: u64 = 15_000;
+
+/// Cool-battery hysteresis thresholds (0.1°C): enter cool mode at `<= 21.0°C`, exit at `>= 25.0°C`,
+/// eliminating flapping around `22.0°C`.
+pub const COOL_ENTER_01C: i64 = 210;
+pub const COOL_EXIT_01C: i64 = 250;
+
+pub const fn update_cool_mode(active: bool, temp_01c: i64) -> bool {
+    if active {
+        temp_01c < COOL_EXIT_01C
+    } else {
+        temp_01c <= COOL_ENTER_01C
+    }
+}
 
 /// Evict samples older than `window_ms` from a sliding temperature history queue.
 fn prune_temp_hist(hist: &mut VecDeque<(u64, i64)>, now_ms: u64, window_ms: u64) {
@@ -83,7 +98,9 @@ pub struct ThermalInput {
     pub floor: BusMa,
     pub target: Temp01C,
     pub now_ms: u64,
-    pub cv_only: bool,
+    /// Orthogonal upward-raise lock (e.g. ADSP `SOC >= 76%` monotonic ratchet or active OV calm).
+    /// Unlike legacy `cv_only`, normal CV charging does NOT lock thermal recovery (e.g. night->day).
+    pub lock_raise: bool,
     pub discharging: bool,
     pub v_high_ok: bool,
     pub ibat_ibus: BusMa,
@@ -194,7 +211,7 @@ impl ThermalState {
                     && (err > -3
                         || span_ms < 15_000
                         || (slope60 > 0 && !allow_slope_up)
-                        || inp.cv_only
+                        || inp.lock_raise
                         || inp.discharging
                         || !inp.v_high_ok
                         || (!inp.bypass_anti_windup
@@ -331,6 +348,12 @@ impl TfgGuardState {
             } else {
                 return None;
             }
+        }
+
+        if temp >= TFG_HARD_FLOOR_01C {
+            self.ceil_ma = floor_ma;
+            self.last_step_ms = now_ms;
+            return Some(BusMa(self.ceil_ma));
         }
 
         let dt_ms = now_ms.saturating_sub(self.last_step_ms).min(5000) as i64;

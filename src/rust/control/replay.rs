@@ -654,10 +654,10 @@ fn replay_csv_records(
                 diff_sum += (a.target.0 - row.recorded_target_ma).abs();
                 diff_cnt += 1;
             }
-            if a.pid.dcir.high_r_mode {
+            if a.cv.dcir.high_r_mode {
                 sum.high_r_latched = true;
             }
-            if a.pid.ratchet.locked {
+            if a.cv.ov_episodes >= 2 {
                 sum.soft_cap_locked = true;
             }
         }
@@ -989,10 +989,10 @@ fn replay_csv_counterfactual(
                 diff_sum += (a.target.0 - row.recorded_target_ma).abs();
                 diff_cnt += 1;
             }
-            if a.pid.dcir.high_r_mode {
+            if a.cv.dcir.high_r_mode {
                 sum.high_r_latched = true;
             }
-            if a.pid.ratchet.locked {
+            if a.cv.ov_episodes >= 2 {
                 sum.soft_cap_locked = true;
             }
         }

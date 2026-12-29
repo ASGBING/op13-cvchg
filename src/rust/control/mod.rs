@@ -50,8 +50,8 @@ pub use contract::{
 pub use engine::{ControlEngine, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_ON_01C};
 #[cfg(test)]
 pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage,
-    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, ADSP_VOOC_RATCHET_SOC,
+    FAILSAFE_MAX_TRIPS, QCOM_PPS_MOS_WD_GUARD_MS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
 };
 #[cfg(test)]
 pub use pacer::{
@@ -60,23 +60,24 @@ pub use pacer::{
 };
 #[cfg(test)]
 pub use pid::{
-    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, GaugeTracker, HwTripDetector, HwTripObs,
-    PidState, RegInput, COOL_TEMP_MAX_01C, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
-    HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
-    WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, CvInput, DynamicsObs, GaugeTracker,
+    HwTripDetector, HwTripObs, VoltageCvVoter, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA,
+    HIGH_R_MIN_CELL_IBAT_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, POST_CUT_CALM_MS,
+    POST_DROP_CALM_MS, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 pub use proto::{CurrentActuator, FastProto};
 #[cfg(test)]
 pub use proto::{
-    compute_pps_envelope, PpsEnvContext, PpsEnvInput, PpsVbusFloorGuard, TimerResetStrategy,
-    PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_HOLD_MAX_MS, PPS_KERNEL_DEADBAND_CELL_MA,
-    PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
-    PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV, PPS_VBUS_FLOOR_HOLD_MS,
-    PPS_VBUS_FLOOR_MARGIN_MV,
+    pps_floor_stall_min_target, FailsafeCutReq, PpsVbusFloorGuard, TimerResetStrategy,
+    PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_KERNEL_DEADBAND_CELL_MA, PPS_STOP_BRAKE_CELL_MA,
+    PPS_VBUS_FLOOR_DROP_RESET_MV, PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
 };
 use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]
-pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
+pub use thermal::{
+    thermal_anti_windup_margin, update_cool_mode, TfgGuardState, ThermalInput, ThermalState,
+    COOL_ENTER_01C, COOL_EXIT_01C, TFG_HARD_FLOOR_01C,
+};
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_pps_unlock_stat, parse_svooc_stat,
     parse_warm_stat, pps_55w_unlock_active, read_effective_temp_bounds, read_proto_status_votes,
@@ -1300,7 +1301,7 @@ impl Controller {
             let t = now_ms();
             if let Some(a) = self.engine.active_mut() {
                 a.last_timer_reset_ms = t;
-                a.pid.last_ms = t;
+                a.cv.last_ms = t;
             }
             let _ = mmi_restore(&self.env);
             self.restore_temp_proto_disable();
@@ -1487,7 +1488,7 @@ impl Controller {
             let t = now_ms();
             if let Some(a) = self.engine.active_mut() {
                 a.last_timer_reset_ms = t;
-                a.pid.last_ms = t;
+                a.cv.last_ms = t;
             }
             self.restore_temp_proto_disable();
             self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);

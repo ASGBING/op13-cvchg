@@ -11,7 +11,8 @@
 use crate::control::proto::FastProto;
 use crate::units::BusMa;
 
-pub const MAX_STEP_EMERG_PCT: i64 = 8;
+pub const MAX_STEP_EMERG_PCT: i64 = 12;
+pub const MAX_STEP_HARD_RED_PCT: i64 = 20;
 
 /// Deterministic safety-first tie-break attribution order (highest to lowest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +82,7 @@ pub struct ArbiterDecision {
     pub win_voter: VoteSource,
 }
 
-/// Typed input for emergency / hard-red overvoltage current cut builders.
+/// Typed input for physics-based Ohm's-law emergency / hard-red overvoltage current cuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OvervoltCutReq {
     pub proto: FastProto,
@@ -89,13 +90,21 @@ pub struct OvervoltCutReq {
     pub ibat_ibus: BusMa,
     pub target: BusMa,
     pub last_written: BusMa,
+    /// Bus-referred effective internal resistance (`mV` per `1000 mA` bus current, >= 30 mΩ).
+    pub r_bus_mohm: i64,
+    /// Voltage overshoot above `eff.setpoint` (mV, >= 1).
+    pub exceed_sp_mv: i64,
+    /// Minimum regulated bus floor for this protocol (`500 mA` UFCS PR=1, `300 mA` otherwise).
+    pub min_bus_ma: i64,
+    /// Optional PPS VBUS-floor anti-windup floor (prevents mild <=3mV EMERG from collapsing to 300mA).
+    pub pps_stall_floor: Option<i64>,
 }
 
 pub struct MinArbiter;
 
 impl MinArbiter {
     /// Compute the unconditional minimum across all `Some(...)` votes in `req.votes`
-    /// with deterministic safety-first tie-break attribution.
+    /// with deterministic tie-break attribution.
     pub fn arbitrate(req: ArbiterReq) -> ArbiterDecision {
         let ranked = [
             (VoteSource::KernelSafety, req.votes.kernel_safety),
@@ -140,13 +149,34 @@ impl MinArbiter {
         }
     }
 
-    fn build_overvolt_cut(req: OvervoltCutReq, step_pct: i64, apply_pps_extra: bool) -> BusMa {
+    fn build_physics_cut(
+        req: OvervoltCutReq,
+        margin_mv: i64,
+        min_pct: i64,
+        max_pct: i64,
+        apply_pps_extra: bool,
+        honor_pps_stall_floor: bool,
+    ) -> (i64, BusMa) {
         let base = if !req.discharging && req.ibat_ibus.0 > 0 && req.target.0 > req.ibat_ibus.0 {
             req.ibat_ibus.0
         } else {
             req.target.0
+        }
+        .max(0);
+        let r_bus = req.r_bus_mohm.max(30);
+        let fine_step = req.proto.fine_step_ma();
+        let dv_cut = req.exceed_sp_mv.max(1) + margin_mv;
+        let di_ohms = (dv_cut * 1000) / r_bus;
+        let min_cut = (base * min_pct / 100).max(fine_step);
+        let max_cut = (base * max_pct / 100).max(fine_step);
+        let di = di_ohms.clamp(min_cut, max_cut);
+        let eff_pct = if base > 0 {
+            (di * 100 / base).clamp(1, max_pct)
+        } else {
+            min_pct
         };
-        let mut next = base * (100 - step_pct) / 100;
+
+        let mut next = base.saturating_sub(di);
         next = req.proto.overvolt_pullback(
             next,
             req.discharging,
@@ -154,21 +184,35 @@ impl MinArbiter {
             req.last_written,
             apply_pps_extra,
         );
-        if next >= req.target.0 && req.target.0 > 0 {
-            next = req.target.0 - 1;
+        if honor_pps_stall_floor {
+            if let Some(floor_ma) = req.pps_stall_floor {
+                next = next.max(floor_ma);
+            }
         }
-        BusMa(next.max(300))
+        if next >= req.target.0 && req.target.0 > 0 {
+            next = req.target.0 - fine_step.min(req.target.0);
+        }
+        let min_bus = req.min_bus_ma.max(300);
+        (eff_pct, BusMa(next.max(min_bus)))
     }
 
-    /// Overvoltage cut generator for `HARD_RED` (`vbat >= eff.hard_red`).
+    /// Physics-based Ohm's-law overvoltage cut for `HARD_RED` (`vbat >= eff.hard_red`).
     pub fn build_hard_red_cut(req: OvervoltCutReq) -> BusMa {
-        Self::build_overvolt_cut(req, MAX_STEP_EMERG_PCT, true)
+        Self::build_physics_cut(req, 20, 8, MAX_STEP_HARD_RED_PCT, true, false).1
     }
 
-    /// Overvoltage cut generator for `EMERG` (`vbat > eff.volt_max`).
-    pub fn build_emerg_cut(req: OvervoltCutReq, exceed_mv: i64) -> (i64, BusMa) {
-        let step_pct = (1 + exceed_mv / 3).clamp(1, MAX_STEP_EMERG_PCT);
-        let cut = Self::build_overvolt_cut(req, step_pct, exceed_mv >= 3);
-        (step_pct, cut)
+    /// Physics-based Ohm's-law overvoltage cut for `EMERG` (`vbat > eff.volt_max`).
+    pub fn build_emerg_cut(req: OvervoltCutReq, exceed_vmax_mv: i64) -> (i64, BusMa) {
+        let min_pct = (2 + exceed_vmax_mv / 3).clamp(2, 8);
+        let apply_pps_extra = exceed_vmax_mv >= 3;
+        let honor_pps_stall_floor = req.proto == FastProto::Pps && exceed_vmax_mv <= 3;
+        Self::build_physics_cut(
+            req,
+            10,
+            min_pct,
+            MAX_STEP_EMERG_PCT,
+            apply_pps_extra,
+            honor_pps_stall_floor,
+        )
     }
 }

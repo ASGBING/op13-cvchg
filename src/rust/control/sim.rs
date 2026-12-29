@@ -1312,10 +1312,10 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             if a.last_win_voter == Some(VoteSource::KernelSafety) {
                 rep.saw_kernel_safety_win = true;
             }
-            if a.pid.dcir.high_r_mode {
+            if a.cv.dcir.high_r_mode {
                 rep.high_r_latched = true;
             }
-            if a.pid.ratchet.locked {
+            if a.cv.ov_episodes >= 2 {
                 rep.soft_cap_locked = true;
             }
             let ibus = engine.ibat_ibus().0;
