@@ -10,21 +10,22 @@ use crate::control::{
     compute_failsafe_derate_cap, compute_pps_envelope as compute_pps_env_new, desired_ladder_mode,
     effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
     file_meta_sig, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
-    parse_warm_stat, post_timer_reset_target, should_conservative_engage,
-    thermal_anti_windup_margin, timer_reset_floor, timer_reset_peak_drop_req,
-    timer_reset_poll_should_break, CandidateKind, ChargePhase, Controller, CvStage, EffThresholds,
-    FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
-    KernelSafetyShadowTracker, LadderMode, PidState, PpsEnvContext, PpsEnvInput, RegInput,
-    StageACandidate, StageBVotes, StockCsvSample, StockCsvTracker, SustainedPeakTracker,
-    ThermalInput, ThermalState, TickObs, TrThrottleObs, TrThrottleTracker, TwoStageArbiter,
-    VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
-    HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
-    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
-    PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C,
-    SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS,
-    STOCK_CSV_QUIET_MAX_IBAT_MA, STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
-    SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA,
-    UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    parse_warm_stat, post_timer_reset_target, quantize_vooc_curr_ceiling_safe,
+    should_conservative_engage, thermal_anti_windup_margin, timer_reset_floor,
+    timer_reset_peak_drop_req, timer_reset_poll_should_break, ActuatorPacer, ActuatorProfile,
+    ArbiterReq, ChargePhase, Controller, CvStage, EffThresholds, FastProto, FullTermOutcome,
+    FullTermSample, FullTermTracker, GaugeTracker, KernelSafetyShadowTracker, LadderMode,
+    MinArbiter, MinVotes, OvervoltCutReq, PacerInput, PidState, PpsEnvContext, PpsEnvInput,
+    RegInput, StockCsvSample, StockCsvTracker, SustainedPeakTracker, ThermalInput, ThermalState,
+    TickObs, TrThrottleObs, TrThrottleTracker, VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS,
+    HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA,
+    HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS,
+    PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+    PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C,
+    SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
+    STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA, SUSTAINED_PEAK_WINDOW_MS,
+    TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    VOOC_TYPE2_CURR_TABLE, VOOC_TYPE3_CURR_TABLE, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
     check_platform_support, detect_ufcs_pr, dt_node_enabled, find_elf64_defined_symbols,
@@ -238,6 +239,7 @@ impl PidTestExt for PidState {
             series,
             vbat: CellMv(vbat_mv),
             vbus_mv: if v_high_ok { 9000 } else { 5000 },
+            vbus_warn_mv: 0,
             ibat_ibus: BusMa(ibat_ibus_ma),
             soc,
             discharging,
@@ -2761,117 +2763,129 @@ fn test_phase2_service_wait_child_interruptible_sigterm() {
 
 #[test]
 fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
-    // 1. Stage B tie-break priority: KernelSafety > Cap > Thermal > PpsEnv > OverVoltCut > Candidate
-    let cand_pid = StageACandidate {
-        kind: CandidateKind::PidStep,
-        target: BusMa(5000),
-        adjust: 1,
-        wants_write: true,
-        force_write: false,
+    // 1. Unconditional MinArbiter tie-break priority (zero privilege bypasses):
+    //    KernelSafety > Failsafe > CpHeadroom > Cap > TfgProtect > Thermal > OverVoltCut > VoltageCv
+    let base_req = |votes: MinVotes, wants_write: bool, force_write: bool, last_written: i64| {
+        ArbiterReq {
+            votes,
+            adjust: 1,
+            wants_write,
+            force_write,
+            last_written: BusMa(last_written),
+        }
     };
-    let d_ks = TwoStageArbiter::arbitrate(
-        cand_pid,
-        StageBVotes {
-            cap: Some(BusMa(5000)),
-            tfg_protect: None,
-            thermal: Some(BusMa(5000)),
-            pps_env: Some(BusMa(5000)),
-            kernel_safety: Some(BusMa(5000)),
-        },
-        BusMa(4500),
-    );
-    assert_eq!((d_ks.target, d_ks.win_voter, d_ks.should_write), (BusMa(5000), VoteSource::KernelSafety, true));
 
-    let d_cap = TwoStageArbiter::arbitrate(
-        cand_pid,
-        StageBVotes {
-            cap: Some(BusMa(5000)),
-            tfg_protect: None,
+    let d_ks = MinArbiter::arbitrate(base_req(
+        MinVotes {
+            kernel_safety: Some(BusMa(5000)),
+            failsafe: Some(BusMa(5000)),
+            cp_headroom: Some(BusMa(5000)),
+            tfg_protect: Some(BusMa(5000)),
             thermal: Some(BusMa(5000)),
-            pps_env: Some(BusMa(5000)),
-            kernel_safety: None,
+            overvolt_cut: Some(BusMa(5000)),
+            voltage_cv: Some(BusMa(5000)),
+            cap: Some(BusMa(5000)),
         },
-        BusMa(4500),
+        true,
+        false,
+        4500,
+    ));
+    assert_eq!(
+        (d_ks.target, d_ks.win_voter, d_ks.should_write),
+        (BusMa(5000), VoteSource::KernelSafety, true)
     );
+
+    let d_fs = MinArbiter::arbitrate(base_req(
+        MinVotes {
+            failsafe: Some(BusMa(5000)),
+            cp_headroom: Some(BusMa(5000)),
+            cap: Some(BusMa(5000)),
+            ..MinVotes::default()
+        },
+        true,
+        true,
+        4500,
+    ));
+    assert_eq!(d_fs.win_voter, VoteSource::Failsafe);
+
+    let d_cp = MinArbiter::arbitrate(base_req(
+        MinVotes {
+            cp_headroom: Some(BusMa(5000)),
+            cap: Some(BusMa(5000)),
+            thermal: Some(BusMa(5000)),
+            ..MinVotes::default()
+        },
+        true,
+        true,
+        4500,
+    ));
+    assert_eq!(d_cp.win_voter, VoteSource::CpHeadroom);
+
+    // Non-derating thermal resting at cap attributes cleanly to Cap (never false Thermal)
+    let d_cap = MinArbiter::arbitrate(base_req(
+        MinVotes {
+            cap: Some(BusMa(5000)),
+            thermal: Some(BusMa(5000)),
+            voltage_cv: Some(BusMa(5000)),
+            ..MinVotes::default()
+        },
+        true,
+        false,
+        4500,
+    ));
     assert_eq!(d_cap.win_voter, VoteSource::Cap);
 
-    let d_th = TwoStageArbiter::arbitrate(
-        cand_pid,
-        StageBVotes {
+    // Active thermal derate (< cap) unconditionally wins over VoltageCv/OverVoltCut
+    let d_th = MinArbiter::arbitrate(base_req(
+        MinVotes {
             cap: Some(BusMa(6000)),
-            tfg_protect: None,
             thermal: Some(BusMa(5000)),
-            pps_env: Some(BusMa(5000)),
-            kernel_safety: None,
+            voltage_cv: Some(BusMa(5000)),
+            ..MinVotes::default()
         },
-        BusMa(4500),
-    );
+        true,
+        false,
+        4500,
+    ));
     assert_eq!(d_th.win_voter, VoteSource::Thermal);
 
-    let d_env = TwoStageArbiter::arbitrate(
-        cand_pid,
-        StageBVotes {
-            cap: Some(BusMa(6000)),
-            tfg_protect: None,
-            thermal: Some(BusMa(6000)),
-            pps_env: Some(BusMa(5000)),
-            kernel_safety: None,
-        },
-        BusMa(4500),
-    );
-    assert_eq!(d_env.win_voter, VoteSource::PpsEnv);
-
-    let cand_ov = StageACandidate {
-        kind: CandidateKind::OverVoltCut,
-        target: BusMa(4200),
-        adjust: -1,
-        wants_write: true,
-        force_write: true,
-    };
-    let d_ov = TwoStageArbiter::arbitrate(
-        cand_ov,
-        StageBVotes {
+    // OverVoltCut wins over higher cap/thermal, while lower thermal wins unconditionally
+    let d_ov = MinArbiter::arbitrate(base_req(
+        MinVotes {
             cap: Some(BusMa(5000)),
-            tfg_protect: None,
             thermal: Some(BusMa(5000)),
-            pps_env: Some(BusMa(3000)), // ignored for OverVoltCut
-            kernel_safety: None,
+            overvolt_cut: Some(BusMa(4200)),
+            ..MinVotes::default()
         },
-        BusMa(4500),
-    );
+        true,
+        true,
+        4500,
+    ));
     assert_eq!((d_ov.target, d_ov.win_voter), (BusMa(4200), VoteSource::OverVoltCut));
 
-    // PpsHold ignores PpsEnv hysteresis pullback while immediately obeying Thermal drop
-    let cand_hold = StageACandidate {
-        kind: CandidateKind::PpsHold,
-        target: BusMa(2376),
-        adjust: 1,
-        wants_write: true,
-        force_write: false,
-    };
-    let d_hold_ok = TwoStageArbiter::arbitrate(
-        cand_hold,
-        StageBVotes {
+    let d_hold_ok = MinArbiter::arbitrate(base_req(
+        MinVotes {
             cap: Some(BusMa(5000)),
-            tfg_protect: None,
             thermal: Some(BusMa(5000)),
-            pps_env: Some(BusMa(2340)),
-            kernel_safety: None,
+            voltage_cv: Some(BusMa(2376)),
+            ..MinVotes::default()
         },
-        BusMa(2376),
-    );
+        true,
+        false,
+        2376,
+    ));
     assert_eq!((d_hold_ok.target, d_hold_ok.should_write), (BusMa(2376), false));
-    let d_hold_th = TwoStageArbiter::arbitrate(
-        cand_hold,
-        StageBVotes {
+    let d_hold_th = MinArbiter::arbitrate(base_req(
+        MinVotes {
             cap: Some(BusMa(5000)),
-            tfg_protect: None,
             thermal: Some(BusMa(2200)),
-            pps_env: Some(BusMa(2340)),
-            kernel_safety: None,
+            voltage_cv: Some(BusMa(2376)),
+            ..MinVotes::default()
         },
-        BusMa(2376),
-    );
+        true,
+        false,
+        2376,
+    ));
     assert_eq!(
         (d_hold_th.target, d_hold_th.should_write, d_hold_th.win_voter),
         (BusMa(2200), true, VoteSource::Thermal)
@@ -5139,12 +5153,18 @@ fn test_pkx110_1s_pps_ibus_guard_and_wide_r_zero_fp() {
         "1S STOP_ZONE fast-rise must clamp to cell-side -250mA (ibus-125 = 4255mA), not ibus-250 or 8511mA"
     );
 
-    let cut = TwoStageArbiter::build_hard_red_cut(FastProto::Pps, false, ibus_1631, BusMa(4464), BusMa(4464));
+    let cut = MinArbiter::build_hard_red_cut(OvervoltCutReq {
+        proto: FastProto::Pps,
+        discharging: false,
+        ibat_ibus: ibus_1631,
+        target: BusMa(4464),
+        last_written: BusMa(4464),
+    });
     assert!(
-        cut.target.0 <= ibus_1631.0 - 250,
+        cut.0 <= ibus_1631.0 - 250,
         "1S HARD_RED must cut below ibus-250 ({}), got {}",
         ibus_1631.0 - 250,
-        cut.target.0
+        cut.0
     );
 }
 
@@ -5462,6 +5482,7 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
             series: CellSeries::S2,
             vbat: CellMv(4380),
             vbus_mv: 9000,
+            vbus_warn_mv: 0,
             ibat_ibus: BusMa(2000),
             soc: 50,
             discharging: false,
@@ -5508,10 +5529,10 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
 
     // 2. FastProto::Svooc 100mA quantization & overvolt pullback
     assert_eq!(FastProto::from_chgtype(14), Some(FastProto::Svooc));
-    assert_eq!(FastProto::Svooc.quantize_current(7380, false, 7300), 7300);
-    assert_eq!(FastProto::Svooc.quantize_current(4190, false, 7300), 4100);
-    assert_eq!(FastProto::Svooc.quantize_current(450, false, 7300), 500);
-    assert_eq!(FastProto::Svooc.quantize_current(250, true, 7300), 300);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(7380, false, 7300), 7300);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(4190, false, 7300), 4100);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(450, false, 7300), 500);
+    assert_eq!(ActuatorProfile::NonAdspSvooc.quantize(250, true, 7300), 300);
     assert_eq!(
         FastProto::Svooc.overvolt_pullback(5000, false, BusMa(5000), BusMa(5000), false),
         4900
@@ -6702,6 +6723,7 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
             series: CellSeries::S2,
             vbat: CellMv(4360),
             vbus_mv: vbus,
+            vbus_warn_mv: 0,
             ibat_ibus: BusMa(4550),
             soc: 40,
             discharging: false,
@@ -6878,6 +6900,7 @@ fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
             series,
             vbat: CellMv(vbat),
             vbus_mv: 9200,
+            vbus_warn_mv: 0,
             ibat_ibus: BusMa(ibat_ibus),
             soc,
             discharging: false,
@@ -7225,10 +7248,11 @@ fn test_adsp_vooc_assist_tfg_guard_ocp_and_vooc_curr_nodes() {
     };
 
     let o1 = ctl.engine.step_tick(&mk(1000, 680, 1, None));
-    assert_eq!(o1.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 9100 });
+    // Ceiling-safe quantization: type=2 VOOC_CURR snaps 9100 -> 9000 mA (prevents kernel round-UP to 9500 mA!)
+    assert_eq!(o1.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 9000 });
     let snap_adsp = ctl.engine.state_snapshot();
     assert_eq!(snap_adsp.phase, "adsp_assist");
-    assert_eq!(snap_adsp.target_ma, 9100, "AdspVoocAssist state_snapshot target_ma must match vooc_curr_ma");
+    assert_eq!(snap_adsp.target_ma, 9000, "AdspVoocAssist state_snapshot target_ma must match vooc_curr_ma");
     assert_eq!(snap_adsp.ceiling_ma, 9100);
 
     // recon includes VOOC_CURR and legacy C14/C15 SVOOC fallback symbols
@@ -8210,6 +8234,7 @@ fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
             series,
             vbat: CellMv(vbat),
             vbus_mv: vbus,
+            vbus_warn_mv: 0,
             ibat_ibus: BusMa(ibat_ibus),
             soc: 93,
             discharging: false,
@@ -12631,4 +12656,151 @@ UFCS_CURR: OCPB_OPLUS_STG_VOTER:\ten=1 v=4200\n";
         ks_vooc.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
         Some(("VBUS_ADJ_RETRY_VOTER", BusMa(3000)))
     );
+}
+
+#[test]
+fn test_commit4_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
+    use crate::control::{ControlEngine, ControlOut, TickEvent, TickObs};
+    use crate::sys::BatteryLog;
+
+    // 1. Binary-verified VOOC_CURR ceiling-safe tables:
+    //    - type=2 (2S): skips 7300 (7400->7000), prevents round-UP overshoot (9100->9000, 2400->2000)
+    //    - type=3 (1S): exact cp_curr_table/2 floor (1650->1500, 2100->2000, 6400->6300)
+    assert!(!VOOC_TYPE2_CURR_TABLE.contains(&7300));
+    assert_eq!(quantize_vooc_curr_ceiling_safe(7400, 10000, Some(2), CellSeries::S2), 7000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(7500, 10000, Some(2), CellSeries::S2), 7500);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(9100, 9100, Some(2), CellSeries::S2), 9000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(2400, 9100, Some(2), CellSeries::S2), 2000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(1650, 8000, Some(3), CellSeries::S1), 1500);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(2100, 8000, Some(3), CellSeries::S1), 2000);
+    assert_eq!(quantize_vooc_curr_ceiling_safe(6400, 8000, Some(3), CellSeries::S1), 6300);
+    assert_eq!(VOOC_TYPE3_CURR_TABLE.first().copied(), Some(1000));
+
+    // 2. UFCS PR=0 direct raw mA (50 mA step, NOT coarse curr_table) vs UFCS PR=1 (10 mA step, 500 mA floor)
+    assert_eq!(ActuatorProfile::UfcsLegacy.quantize(4670, false, 9100), 4650);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(4678, false, 9100), 4670);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(380, true, 9100), 500);
+    assert_eq!(ActuatorProfile::UfcsPr.quantize(300, true, 300), 300);
+
+    // 3. Non-ADSP AP-SVOOC boundary cliff hysteresis (`598 -> 500 mA` PKG110 fix):
+    //    holds 600 mA up to 2 ticks when within 25 mA and <= hard_cap_ma; drops on 3rd tick,
+    //    or immediately when hard_cap_ma < 600 or urgent_cut == true!
+    let mut sv_pacer = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
+    let p0 = sv_pacer.commit(PacerInput {
+        raw_ma: 600,
+        hard_cap_ma: 3000,
+        cv_only: true,
+        urgent_cut: false,
+        now_ms: 1000,
+    });
+    assert_eq!(p0.committed_ma, 600);
+    let p1 = sv_pacer.commit(PacerInput {
+        raw_ma: 598,
+        hard_cap_ma: 3000,
+        cv_only: true,
+        urgent_cut: false,
+        now_ms: 1500,
+    });
+    assert_eq!(p1.committed_ma, 600, "tick 1 near 600mA cliff must hold 600mA");
+    let p2 = sv_pacer.commit(PacerInput {
+        raw_ma: 595,
+        hard_cap_ma: 3000,
+        cv_only: true,
+        urgent_cut: false,
+        now_ms: 2000,
+    });
+    assert_eq!(p2.committed_ma, 600, "tick 2 near 600mA cliff still holds 600mA");
+    let p3 = sv_pacer.commit(PacerInput {
+        raw_ma: 595,
+        hard_cap_ma: 3000,
+        cv_only: true,
+        urgent_cut: false,
+        now_ms: 2500,
+    });
+    assert_eq!(p3.committed_ma, 500, "3rd consecutive sub-600mA tick drops cleanly to 500mA");
+
+    // Cap violation or urgent_cut bypasses cliff hysteresis immediately
+    let mut sv_urgent = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
+    let _ = sv_urgent.commit(PacerInput { raw_ma: 600, hard_cap_ma: 3000, cv_only: true, urgent_cut: false, now_ms: 1000 });
+    let pu = sv_urgent.commit(PacerInput { raw_ma: 595, hard_cap_ma: 580, cv_only: true, urgent_cut: false, now_ms: 1500 });
+    assert_eq!(pu.committed_ma, 500, "cliff hold must never exceed hard_cap_ma");
+
+    // 4. ThirdPps 500 ms upward dwell (aligned to 500ms oplus_pps_monitor_work) + immediate downward cut bypass
+    let mut pps_pacer = ActuatorPacer::new(ActuatorProfile::ThirdPps);
+    assert_eq!(pps_pacer.commit(PacerInput { raw_ma: 2000, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 2000);
+    // +200ms upward move held for 500ms monitor_work dwell
+    let pps_hold = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1200 });
+    assert_eq!((pps_hold.committed_ma, pps_hold.changed, pps_hold.dwell_held), (2000, false, true));
+    // +500ms upward move commits
+    let pps_up = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1500 });
+    assert_eq!((pps_up.committed_ma, pps_up.changed, pps_up.dwell_held), (2500, true, false));
+    // +200ms downward cut commits immediately
+    let pps_dn = pps_pacer.commit(PacerInput { raw_ma: 2200, hard_cap_ma: 5000, cv_only: false, urgent_cut: false, now_ms: 1700 });
+    assert_eq!((pps_dn.committed_ma, pps_dn.changed, pps_dn.dwell_held), (2200, true, false));
+
+    // 5. CoprocSvooc 2000ms initial / 6000ms steady upward AP slot pacing + immediate downward bypass
+    let mut coproc_pacer = ActuatorPacer::new(ActuatorProfile::for_coproc_svooc(Some(2), CellSeries::S2));
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 5200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 5000);
+    // +1000ms upward held (first slot 2000ms)
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 2000 }).committed_ma, 5000);
+    // +2000ms upward commits to exact table entry 6000
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 3000 }).committed_ma, 6000);
+    // +4000ms steady upward held (steady slot 6000ms)
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 7000 }).committed_ma, 6000);
+    // +6000ms steady upward commits 7400 -> 7000 (skips 7300!)
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: 9100, cv_only: false, urgent_cut: false, now_ms: 9000 }).committed_ma, 7000);
+    // +500ms downward thermal cut commits immediately
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 4600, hard_cap_ma: 4600, cv_only: false, urgent_cut: true, now_ms: 9500 }).committed_ma, 4500);
+
+    // 6. DT-driven CP_HEADROOM on 10.5V VBUS OVP DTBO (e.g. PKB110[07] / PLF110[03] -> 9280/9350 mV)
+    let mut pol_105 = test_fixture_policy("PKB110", "6.6-android15-8-4k").unwrap();
+    pol_105.vbus_ov_thr_mv = 10_500;
+    assert_eq!(pol_105.cp_vbus_headroom_bounds(), (9280, 9350));
+    let cfg_105 = Config::default_for(&pol_105);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng_105, _) = ControlEngine::new(cfg_105, pol_105, caps, true);
+    let mk_1s = |now_ms: u64, vbus: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: crate::control::parse_svooc_stat(
+            "1 1 1 20 73 0 10 0 1 1 435 495 500 0 1 1 80 1",
+        ),
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: 40,
+            vbat_mv: 4250,
+            ibat_ma: 10_000, // 5000 mA bus on 1S 2:1
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_105.step_tick(&mk_1s(1000, 9000));
+    assert!(eng_105.is_engaged());
+    // At vbus=9360 mV (>= 9350 mV DT-driven cut, well below 9850 mV fixed constant!), CP_HEADROOM MUST fire!
+    let out_cp = eng_105.step_tick(&mk_1s(2500, 9360));
+    assert!(
+        out_cp
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(m) if m.contains("CP_HEADROOM vbus=9360 >= 9350"))),
+        "10.5V DTBO must trigger CP_HEADROOM at 9360 mV: {:?}",
+        out_cp.events
+    );
+    assert!(matches!(out_cp.hw.control, ControlOut::Active { bus_ma, .. } if bus_ma < 5000));
 }

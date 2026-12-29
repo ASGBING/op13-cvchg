@@ -211,39 +211,6 @@ impl FastProto {
         }
     }
 
-    /// Quantize bus current to protocol hardware granularity (UFCS: 50mA; SVOOC: 100mA; PPS: 1mA).
-    pub const fn quantize_current(
-        self,
-        raw_ma: i64,
-        cv_only: bool,
-        eff_cap: i64,
-    ) -> i64 {
-        let mut ma = if raw_ma < 0 { 0 } else { raw_ma };
-        if eff_cap > 0 && ma > eff_cap {
-            ma = eff_cap;
-        }
-        match self {
-            Self::Pps => ma,
-            Self::Ufcs if ma > 0 => {
-                let mut min_u = if cv_only { 300 } else { 500 };
-                if eff_cap > 0 && min_u > eff_cap {
-                    min_u = (eff_cap / 50) * 50;
-                }
-                ma = (ma / 50) * 50;
-                if ma < min_u { min_u } else { ma }
-            }
-            Self::Svooc if ma > 0 => {
-                let mut min_u = if cv_only { 300 } else { 500 };
-                if eff_cap > 0 && min_u > eff_cap {
-                    min_u = (eff_cap / 100) * 100;
-                }
-                ma = (ma / 100) * 100;
-                if ma < min_u { min_u } else { ma }
-            }
-            Self::Ufcs | Self::Svooc => 0,
-        }
-    }
-
     /// Initial ramp floor (mA) on fresh ENGAGE when not in `CvOnly` or `HighSocGentleRamp`.
     pub fn initial_ramp_floor(
         self,

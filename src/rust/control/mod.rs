@@ -4,7 +4,9 @@
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
 pub mod arbiter;
+pub mod contract;
 pub mod engine;
+pub mod pacer;
 pub mod pid;
 pub mod proto;
 #[cfg(test)]
@@ -35,17 +37,26 @@ use crate::sys::{
 use crate::units::BusMa;
 
 #[cfg(test)]
-pub use arbiter::{CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource};
-pub use engine::{
-    ControlEngine, ControlOut, CsvRowData, DesiredHooks, DesiredHw, HealthSample, StartupObs,
-    TickEvent, TickObs, TickOutput, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_ON_01C,
+pub use arbiter::{ArbiterReq, MinArbiter, MinVotes, OvervoltCutReq, VoteSource};
+pub use contract::{
+    ControlOut, CsvRowData, DesiredHooks, DesiredHw, HealthSample, StartupObs, TickEvent, TickObs,
+    TickOutput,
 };
 #[cfg(test)]
-pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage, StockCsvSample,
-    StockCsvTracker, ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C,
-    SHELL_GATE_SVOOC_OFF_01C, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
+pub use contract::{
+    StockCsvSample, StockCsvTracker, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
     STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
+};
+pub use engine::{ControlEngine, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_ON_01C};
+#[cfg(test)]
+pub use engine::{
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage,
+    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
+};
+#[cfg(test)]
+pub use pacer::{
+    quantize_vooc_curr_ceiling_safe, ActuatorPacer, ActuatorProfile, PacerInput,
+    VOOC_TYPE2_CURR_TABLE, VOOC_TYPE3_CURR_TABLE,
 };
 #[cfg(test)]
 pub use pid::{

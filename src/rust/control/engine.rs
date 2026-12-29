@@ -4,23 +4,27 @@
 // and outputs a declarative `DesiredHw` snapshot reconciled idempotently by the thin I/O shell.
 
 use crate::config::Config;
-use crate::control::arbiter::{
-    CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource,
+use crate::control::arbiter::{ArbiterReq, MinArbiter, MinVotes, OvervoltCutReq, VoteSource};
+pub use crate::control::contract::{
+    ControlOut, CsvRowData, DesiredHooks, DesiredHw, StartupObs, StateSnapshot, StockCsvSample,
+    StockCsvTracker, ThermalSnapshot, TickEvent, TickObs, TickOutput,
 };
+use crate::control::pacer::{ActuatorPacer, ActuatorProfile, PacerInput};
 use crate::control::pid::{
-    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, GaugeTracker, HwTripObs, PidState, RegInput,
-    COOL_TEMP_MAX_01C, CP_VBUS_CUT_MIN_INTERVAL_MS, CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV,
-    HW_TRIP_DERATE_PCT, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
+    is_cp_vbus_in_11v_band, GaugeTracker, HwTripObs, PidState, RegInput, COOL_TEMP_MAX_01C,
+    CP_VBUS_CUT_MIN_INTERVAL_MS, CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV, HW_TRIP_DERATE_PCT,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
-use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, TimerResetStrategy};
+use crate::control::proto::{
+    compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, TimerResetStrategy,
+};
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
     compute_eff_thresholds_full, desired_ladder_mode, effective_temp_bounds_with_svooc,
     pps_55w_unlock_active as eval_pps_55w_unlock_active, should_conservative_engage,
     timer_reset_floor, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyParseResult, KernelSafetyShadowTracker, LadderMode, PpsUnlockStat,
-    SustainedPeakTracker, SvoocStat, TempBounds, TfgStat, TrThrottleObs, TrThrottleTracker,
-    TrVerify, TrVerifyOutcome, WarmStat,
+    KernelSafetyShadowTracker, LadderMode, PpsUnlockStat, SustainedPeakTracker, SvoocStat,
+    TempBounds, TrThrottleObs, TrThrottleTracker, TrVerify, TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::{cap_for_proto_req, ProtoCapReq};
@@ -44,16 +48,6 @@ pub const FAILSAFE_HIGH_SOC_HANDOVER_MS: u64 = 30_000;
 pub const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
 /// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
 pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
-/// Low-frequency CSV tail sampling cadence (ms) after leaving `Active` / `AdspVoocAssist`
-/// while an already-engaged charging session remains online (`Idle` or `Hold(*)`).
-pub const STOCK_CSV_INTERVAL_MS: u64 = 10_000;
-/// Sustained near-zero charging current threshold (mA) for full-charge / bypass tail quiesce.
-pub const STOCK_CSV_QUIET_MAX_IBAT_MA: i64 = 50;
-/// Hysteresis charging current threshold (mA) to un-quiesce tail CSV logging if charging resumes.
-pub const STOCK_CSV_RESUME_IBAT_MA: i64 = 150;
-/// Duration (ms) of sustained full-charge (`ui_soc >= 100`) or `bypass` quiescence before
-/// stopping periodic `stock_tail` rows (prevents overnight idle bloat & chart compression).
-pub const STOCK_CSV_QUIET_STOP_MS: u64 = 60_000;
 
 pub fn compute_failsafe_derate_cap(
     trip_ibus: i64,
@@ -110,140 +104,8 @@ pub const fn is_ht_hold_active(
 }
 
 // ============================================================================
-// Pure Observation Inputs & Declarative Desired-Hardware Outputs
+// Internal Active-Tick Contexts
 // ============================================================================
-
-#[derive(Clone, Debug, Default)]
-pub struct StartupObs {
-    pub now_ms: u64,
-    pub dry_run: bool,
-    pub cvchg_loaded: bool,
-    pub init_temp: Option<i64>,
-    pub ht_hold_exists: bool,
-    pub plc_on: bool,
-    pub plc_status: String,
-    pub warm_stat: Option<WarmStat>,
-    pub svooc_stat: Option<SvoocStat>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HealthSample {
-    pub puc_stat: Option<String>,
-    pub warm_stat_raw: Option<String>,
-    pub pdo_stat: Option<String>,
-    pub svooc_stat_raw: Option<String>,
-    pub pps_unlock_stat_raw: Option<String>,
-    pub ladder_mode: LadderMode,
-    pub full_hook_on: bool,
-    pub warm_hook_on: bool,
-    pub pdo_hook_on: bool,
-    pub pps_unlock_on: bool,
-    pub svooc_full_on: bool,
-    pub svooc_warm_on: bool,
-    pub svooc_init_cap_ma: i64,
-    pub shell_inject_on: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct TickObs {
-    pub now_ms: u64,
-    pub usb_online: Option<bool>,
-    pub batt: Option<BatteryLog>,
-    pub adapter_power: i64,
-    pub cpa_power: i64,
-    pub adapter_imax: i64,
-    pub ufcs_base_max: i64,
-    pub warm_stat: Option<WarmStat>,
-    pub svooc_stat: Option<SvoocStat>,
-    pub tfg_stat: Option<TfgStat>,
-    pub pps_unlock_stat: Option<PpsUnlockStat>,
-    pub cvchg_loaded: bool,
-    pub plc_on: bool,
-    pub plc_status: String,
-    pub ht_hold_exists: bool,
-    pub kernel_safety: KernelSafetyParseResult,
-    pub health: Option<HealthSample>,
-    /// Pre-evaluated night thermal window flag (computed by shell from locked local wall-clock).
-    pub night_active: bool,
-}
-
-impl Default for TickObs {
-    fn default() -> Self {
-        Self {
-            now_ms: 0,
-            usb_online: Some(true),
-            batt: None,
-            adapter_power: 0,
-            cpa_power: 0,
-            adapter_imax: 0,
-            ufcs_base_max: 0,
-            warm_stat: None,
-            svooc_stat: None,
-            tfg_stat: None,
-            pps_unlock_stat: None,
-            cvchg_loaded: true,
-            plc_on: false,
-            plc_status: String::new(),
-            ht_hold_exists: false,
-            kernel_safety: KernelSafetyParseResult::default(),
-            health: None,
-            night_active: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CsvRowData {
-    pub soc: i64,
-    pub vbat_mv: i64,
-    pub ibat_ma: i64,
-    pub temp01: i64,
-    pub vbus_mv: i64,
-    pub chgtype: i64,
-    pub target_ma: i64,
-    pub note: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlOut {
-    Released { clear_proto_disables: bool },
-    Active { proto: FastProto, bus_ma: i64, force_write: bool },
-    /// ADSP SVOOC AP-side thermal/warm assist: drives only `VOOC_CURR` + `COOL_DOWN=0` (with
-    /// optional `svooc_warm_hook` 49.5°C & `shell_back` injection; never touches `FV_MAX`,
-    /// `GAUGE_UPDATE`, or `full`/`ladder`/`pdo`/`svooc_full`).
-    AdspAssist { vooc_curr_ma: i64 },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DesiredHooks {
-    pub full: bool,
-    pub ladder: LadderMode,
-    pub ladder_mv: i64,
-    pub warm: bool,
-    pub pdo: bool,
-    pub pps_unlock_55w: bool,
-    pub pps_unlock_canary: bool,
-    pub pps_ibat_target_ma: i64,
-    pub svooc_full: bool,
-    pub svooc_warm: bool,
-    /// Pre-armed first-handshake SVOOC unlock cap (`svooc_init_cap_ma`, 0 = off).
-    pub svooc_init_cap_ma: i64,
-    pub shell_inject_val: Option<i64>,
-}
-
-impl DesiredHooks {
-    #[cfg(test)]
-    pub const fn any_kernel_hook(self) -> bool {
-        self.full
-            || self.ladder.is_active()
-            || self.warm
-            || self.pdo
-            || self.pps_unlock_55w
-            || self.svooc_full
-            || self.svooc_warm
-            || self.svooc_init_cap_ma > 0
-    }
-}
 
 /// Named hook eligibility gates derived once per tick from current phase, protocol & battery state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,7 +141,7 @@ enum CutKind {
 /// Unified parameters for all emergency/overvolt/CP/HW-trip current cuts.
 struct CutRequest {
     kind: CutKind,
-    cand: StageACandidate,
+    cut_target: BusMa,
     eff_cap: i64,
     ceiling: BusMa,
     tfg_protect: Option<BusMa>,
@@ -287,56 +149,6 @@ struct CutRequest {
     cv_only: bool,
     csv_tag: &'static str,
     log_prefix: String,
-}
-
-/// Declarative desired hardware actuator state, reconciled idempotently by the I/O shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DesiredHw {
-    pub control: ControlOut,
-    pub chg_disable: bool,
-    pub apply_proto_switches: bool,
-    pub ht_hold: bool,
-    pub fv_target: i64,
-    pub gauge_rate: i64,
-    pub hooks: DesiredHooks,
-}
-
-/// Rare edge-triggered side effects alongside declarative `DesiredHw`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TickEvent {
-    Log(String),
-    Csv(CsvRowData),
-    RearmGauge(i64),
-    TimerReset(&'static str),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TickOutput {
-    pub hw: DesiredHw,
-    pub events: Vec<TickEvent>,
-    pub sleep_ms: u64,
-    pub exit_code: Option<i32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateSnapshot {
-    pub phase: &'static str,
-    pub engaged: bool,
-    pub cv_only: bool,
-    pub target_ma: i64,
-    pub ceiling_ma: i64,
-    pub thermal_pred: i64,
-    pub timer_count: i64,
-    pub drop_count: i64,
-    pub proto_replug_mask: u8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThermalSnapshot {
-    pub temp01: i64,
-    pub pred: i64,
-    pub ith_cur: i64,
-    pub ceil: i64,
 }
 
 // ============================================================================
@@ -377,6 +189,7 @@ pub enum HoldState {
 #[derive(Clone, Debug)]
 pub struct ActiveSession {
     pub proto: FastProto,
+    pub pacer: ActuatorPacer,
     pub target: BusMa,
     pub ceiling: BusMa,
     pub last_written: BusMa,
@@ -406,7 +219,7 @@ pub struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn new(proto: FastProto, now_ms: u64) -> Self {
+    fn new(proto: FastProto, has_ufcs_pr: bool, now_ms: u64) -> Self {
         let mut pid = PidState::default();
         pid.reset_for_proto_switch(now_ms);
         let mut gauge = GaugeTracker::default();
@@ -414,6 +227,7 @@ impl ActiveSession {
         gauge.engage_ms = now_ms;
         Self {
             proto,
+            pacer: ActuatorPacer::new(ActuatorProfile::for_active(proto, has_ufcs_pr)),
             target: BusMa(0),
             ceiling: BusMa(0),
             last_written: BusMa(-1),
@@ -442,11 +256,12 @@ impl ActiveSession {
     }
 }
 
-/// AP-side thermal/T_FG/warm-hook assist state for Qualcomm ADSP SVOOC (no PID, no voltage-curve hooks).
+/// AP-side thermal/T_FG/warm-hook assist state for Qualcomm ADSP/SOCCP SVOOC (no PID, no voltage-curve hooks).
 #[derive(Clone, Debug)]
 pub struct AdspAssistSession {
     pub vooc_curr_ma: BusMa,
     pub ceiling: BusMa,
+    pub pacer: ActuatorPacer,
     pub safety_shadow: KernelSafetyShadowTracker,
 }
 
@@ -466,106 +281,6 @@ pub const SHELL_GATE_ON_01C: i64 = 370;
 pub const SHELL_GATE_OFF_01C: i64 = 350;
 pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
 pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
-
-/// Typed sample passed to `StockCsvTracker` on non-active ticks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StockCsvSample {
-    pub now_ms: u64,
-    pub ui_soc: i64,
-    pub ibat_ma: i64,
-    pub discharging: bool,
-    pub phase: &'static str,
-}
-
-/// Pure session-scoped tracker that keeps CSV curves continuous at low frequency after
-/// leaving `Active` / `AdspVoocAssist`, avoiding duplicate rows, preventing overnight
-/// zero-current idle bloat, and never polluting unengaged 5V/PD/DCP sessions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StockCsvTracker {
-    pub armed: bool,
-    pub has_emitted: bool,
-    pub last_csv_ms: u64,
-    pub last_soc: Option<i64>,
-    pub last_phase: Option<&'static str>,
-    pub quiet_since_ms: Option<u64>,
-    pub quiesced: bool,
-}
-
-impl StockCsvTracker {
-    pub fn arm(&mut self) {
-        self.armed = true;
-        self.quiet_since_ms = None;
-        self.quiesced = false;
-    }
-
-    pub fn observe_emitted(&mut self, now_ms: u64, ui_soc: i64, phase: &'static str) {
-        if self.last_phase != Some(phase) {
-            self.quiet_since_ms = None;
-            self.quiesced = false;
-        }
-        self.has_emitted = true;
-        self.last_csv_ms = now_ms;
-        self.last_soc = Some(ui_soc);
-        self.last_phase = Some(phase);
-    }
-
-    /// Evaluate whether a non-active `stock_tail` row should be emitted for `s`, updating
-    /// full-charge / bypass quiescence state deterministically on virtual `s.now_ms`.
-    pub fn step_tail(&mut self, s: StockCsvSample) -> bool {
-        if !self.armed {
-            return false;
-        }
-        let phase_changed = self.last_phase != Some(s.phase);
-        let soc_changed = self.last_soc != Some(s.ui_soc);
-        let is_bypass = s.phase == "bypass";
-        let quiet_zone = s.ui_soc >= 100 || is_bypass;
-        let quiet_curr = s.discharging || s.ibat_ma <= STOCK_CSV_QUIET_MAX_IBAT_MA;
-        let active_resume = !s.discharging && s.ibat_ma >= STOCK_CSV_RESUME_IBAT_MA;
-
-        if self.quiesced {
-            let wake = phase_changed
-                || active_resume
-                || (!is_bypass && s.ui_soc < 100)
-                || (is_bypass && soc_changed);
-            if !wake {
-                return false;
-            }
-            self.quiesced = false;
-            self.quiet_since_ms = None;
-        }
-
-        if phase_changed {
-            self.quiet_since_ms = None;
-        }
-
-        if quiet_zone && quiet_curr {
-            match self.quiet_since_ms {
-                None => self.quiet_since_ms = Some(s.now_ms),
-                Some(since) => {
-                    if s.now_ms.saturating_sub(since) >= STOCK_CSV_QUIET_STOP_MS {
-                        self.quiesced = true;
-                        if phase_changed || soc_changed {
-                            self.observe_emitted(s.now_ms, s.ui_soc, s.phase);
-                            return true;
-                        }
-                        return false;
-                    }
-                }
-            }
-        } else {
-            self.quiet_since_ms = None;
-        }
-
-        let due = !self.has_emitted
-            || s.now_ms.saturating_sub(self.last_csv_ms) >= STOCK_CSV_INTERVAL_MS
-            || soc_changed
-            || phase_changed;
-        if due {
-            self.observe_emitted(s.now_ms, s.ui_soc, s.phase);
-        }
-        due
-    }
-}
 
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
@@ -1012,9 +727,11 @@ impl ControlEngine {
                 } else {
                     eff_cap
                 };
-                let bus_ma =
-                    a.proto
-                        .quantize_current(a.target.0, a.cv_stage.is_cv_only(), q_cap);
+                let bus_ma = a.pacer.committed_ma().unwrap_or_else(|| {
+                    a.pacer
+                        .profile()
+                        .quantize(a.target.0, a.cv_stage.is_cv_only(), q_cap)
+                });
                 // Fail-closed semantic guard for SVOOC: `svooc_ibus_ma=0` means passthrough release
                 // and `1..299` returns `-EINVAL`. When safety arbitration drives SVOOC below its
                 // representable minimum (e.g. OEM hard-stop `v == 0` or `v < 300`), release to stock
@@ -1218,6 +935,50 @@ impl ControlEngine {
     ) -> TickOutput {
         self.maybe_emit_stock_tail_csv(obs, &mut events);
         self.update_shell_gate(obs);
+        let has_timer_reset = events
+            .iter()
+            .any(|e| matches!(e, TickEvent::TimerReset(_)));
+        let eff_cap = self.effective_cap_ma();
+        if !has_timer_reset {
+            if let ChargePhase::Active(a) = &mut self.phase {
+                let mut hard_cap = eff_cap;
+                if a.ceiling.0 > 0 {
+                    hard_cap = if hard_cap > 0 {
+                        hard_cap.min(a.ceiling.0)
+                    } else {
+                        a.ceiling.0
+                    };
+                }
+                if a.last_win_voter == Some(VoteSource::KernelSafety) {
+                    let ks_cap = a.target.0.max(0);
+                    hard_cap = if hard_cap > 0 {
+                        hard_cap.min(ks_cap)
+                    } else {
+                        ks_cap
+                    };
+                }
+                let urgent_cut = force_write
+                    || matches!(
+                        a.last_win_voter,
+                        Some(
+                            VoteSource::KernelSafety
+                                | VoteSource::Failsafe
+                                | VoteSource::CpHeadroom
+                                | VoteSource::OverVoltCut
+                        )
+                    );
+                let pd = a.pacer.commit(PacerInput {
+                    raw_ma: a.target.0,
+                    hard_cap_ma: hard_cap,
+                    cv_only: a.cv_stage.is_cv_only(),
+                    urgent_cut,
+                    now_ms: obs.now_ms,
+                });
+                if pd.dwell_held {
+                    a.target = BusMa(pd.committed_ma);
+                }
+            }
+        }
         let hw = self.desired_hw(
             obs.warm_stat.as_ref(),
             obs.svooc_stat.as_ref(),
@@ -1225,9 +986,6 @@ impl ControlEngine {
             obs.cvchg_loaded,
             force_write,
         );
-        let has_timer_reset = events
-            .iter()
-            .any(|e| matches!(e, TickEvent::TimerReset(_)));
         if !has_timer_reset {
             if let (ChargePhase::Active(a), ControlOut::Active { bus_ma, .. }) =
                 (&mut self.phase, &hw.control)
@@ -1886,6 +1644,7 @@ impl ControlEngine {
             a.tr_throttle.reset();
             a.gauge.resync_baseline_sample(vbat, ibat, series, v_high, post_now_ms);
             a.pid.reset_after_timer_reset(&eff, vbat, post_now_ms);
+            a.pacer.reset_timing();
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
 
             let arm_verify = renego_ok
@@ -2274,21 +2033,34 @@ impl ControlEngine {
         );
         let (dis, vbat, soc) = (self.batt.discharging, self.batt.vbat_mv, self.batt.ui_soc);
 
+        let active_proto = self.active().map(|a| a.proto)?;
+        let ks_limit = Self::effective_kernel_safety(active_proto, obs);
         let a = self.active_mut()?;
         if a.failsafe_hits == 0 {
             a.failsafe_trip_ibus = if !dis && ibus > 0 { ibus } else { a.target.0 };
         }
-        let mut new_tgt = a.proto.failsafe_cut_target(
+        let raw_cut = a.proto.failsafe_cut_target(
             a.target.0,
             ibus,
             dis,
             floor,
             a.failsafe_hits == 0 || a.gauge.fresh,
         );
-        if eff_cap > 0 {
-            new_tgt = new_tgt.min(eff_cap);
-        }
+        let dec = MinArbiter::arbitrate(ArbiterReq {
+            votes: MinVotes {
+                kernel_safety: ks_limit,
+                failsafe: Some(BusMa(raw_cut)),
+                cap: (eff_cap > 0).then_some(BusMa(eff_cap)),
+                ..MinVotes::default()
+            },
+            adjust: -1,
+            wants_write: true,
+            force_write: true,
+            last_written: a.last_written,
+        });
+        let new_tgt = dec.target.0;
         a.target = BusMa(new_tgt);
+        a.last_win_voter = Some(dec.win_voter);
         let perm_cv = a.cv_stage.is_cv_only() && soc >= soc_cv;
         a.cv_stage = CvStage::CvOnly { unlock_hits: 0 };
         let locked_now = a.pid.latch_hard_red_soft_cap(a.target, perm_cv, now);
@@ -2535,7 +2307,7 @@ impl ControlEngine {
                         && self.cap_valid
                 }) {
                     let ks_limit = Self::effective_kernel_safety(np, obs);
-                    let mut fresh = ActiveSession::new(np, now);
+                    let mut fresh = ActiveSession::new(np, self.caps.has_ufcs_pr, now);
                     fresh.gauge.resync_baseline_sample(
                         CellMv(self.batt.vbat_mv), CellMa(self.batt.ibat_ma), self.policy.cell_series, self.v_high_ok(), now,
                     );
@@ -2639,7 +2411,7 @@ impl ControlEngine {
         }
 
         // ENGAGE transition
-        let mut active = ActiveSession::new(proto, now);
+        let mut active = ActiveSession::new(proto, self.caps.has_ufcs_pr, now);
         if self.session.conservative_cell {
             active.pid.dcir.high_r_mode = true;
         }
@@ -2897,9 +2669,9 @@ impl ControlEngine {
         if let Some(out) = self.try_cp_protection(obs, &ctx, &mut ev) {
             return out;
         }
-        let (vbus_warn, _) = cp_vbus_headroom_bounds();
+        let (vbus_warn, _) = self.policy.cp_vbus_headroom_bounds();
 
-        // Stage A PID / PPS envelope + Stage B Min-Vote arbitration
+        // Voltage/CV regulation + unconditional MinArbiter
         let (error, cool_mode, series, vbat) = (
             self.eff.setpoint - self.batt.vbat_mv,
             self.batt.batt_temp < COOL_TEMP_MAX_01C,
@@ -2938,6 +2710,7 @@ impl ControlEngine {
                 series,
                 vbat,
                 vbus_mv: self.batt.wired_vbus_mv,
+                vbus_warn_mv: vbus_warn,
                 ibat_ibus,
                 soc: self.batt.ui_soc,
                 discharging: self.batt.discharging,
@@ -3022,7 +2795,7 @@ impl ControlEngine {
             Some(tc) => BusMa(ctx.ceiling.0.min(tc.0)),
             None => ctx.ceiling,
         };
-        let (vbus_warn, _) = cp_vbus_headroom_bounds();
+        let (vbus_warn, _) = self.policy.cp_vbus_headroom_bounds();
         let (cur_tgt, ratchet_cap_ma, freeze_raise, ir_drop_hold, trip_armed) = self
             .active()
             .map(|a| {
@@ -3244,13 +3017,7 @@ impl ControlEngine {
                 std::mem::take(ev),
                 CutRequest {
                     kind: CutKind::HwTrip,
-                    cand: StageACandidate {
-                        kind: CandidateKind::OverVoltCut,
-                        target: BusMa(raw_cut.max(300)),
-                        adjust: -1,
-                        wants_write: true,
-                        force_write: true,
-                    },
+                    cut_target: BusMa(raw_cut.max(300)),
                     eff_cap: ctx.eff_cap,
                     ceiling: ctx.ceiling,
                     tfg_protect: ctx.tfg_protect,
@@ -3265,7 +3032,7 @@ impl ControlEngine {
             ));
         }
 
-        let (_, vbus_soft_max) = cp_vbus_headroom_bounds();
+        let (_, vbus_soft_max) = self.policy.cp_vbus_headroom_bounds();
         if ctx.v_high
             && !self.batt.discharging
             && ctx.ibat_ibus.0 >= 500
@@ -3299,13 +3066,7 @@ impl ControlEngine {
                     std::mem::take(ev),
                     CutRequest {
                         kind: CutKind::CpHeadroom,
-                        cand: StageACandidate {
-                            kind: CandidateKind::OverVoltCut,
-                            target: BusMa(raw_cut.max(300)),
-                            adjust: -1,
-                            wants_write: true,
-                            force_write: true,
-                        },
+                        cut_target: BusMa(raw_cut.max(300)),
                         eff_cap: ctx.eff_cap,
                         ceiling: ctx.ceiling,
                         tfg_protect: ctx.tfg_protect,
@@ -3326,8 +3087,8 @@ impl ControlEngine {
         None
     }
 
-    /// Unified Stage-B arbitration, `SoftRatchet` latch & logging pipeline for all emergency/protection cuts
-    /// (`EMERG`, `HARD_RED`, `HW_TRIP_DERATE`, `CP_HEADROOM`).
+    /// Unified unconditional `MinArbiter` arbitration, `SoftRatchet` latch & logging pipeline
+    /// for all emergency/protection cuts (`EMERG`, `HARD_RED`, `HW_TRIP_DERATE`, `CP_HEADROOM`).
     fn commit_cut_decision(
         &mut self,
         obs: &TickObs,
@@ -3336,17 +3097,28 @@ impl ControlEngine {
     ) -> TickOutput {
         let now = obs.now_ms;
         let last_wr = self.active().expect("active").last_written;
-        let dec = TwoStageArbiter::arbitrate(
-            req.cand,
-            StageBVotes {
-                cap: Some(BusMa(req.eff_cap.max(300))),
+        let (cp_headroom, overvolt_cut) = match req.kind {
+            CutKind::CpHeadroom => (Some(req.cut_target), None),
+            CutKind::Emerg { .. } | CutKind::HardRed | CutKind::HwTrip => {
+                (None, Some(req.cut_target))
+            }
+        };
+        let dec = MinArbiter::arbitrate(ArbiterReq {
+            votes: MinVotes {
+                kernel_safety: req.kernel_safety,
+                failsafe: None,
+                cp_headroom,
                 tfg_protect: req.tfg_protect,
                 thermal: Some(BusMa(req.ceiling.0.max(300))),
-                pps_env: None,
-                kernel_safety: req.kernel_safety,
+                overvolt_cut,
+                voltage_cv: None,
+                cap: Some(BusMa(req.eff_cap.max(300))),
             },
-            last_wr,
-        );
+            adjust: -1,
+            wants_write: true,
+            force_write: true,
+            last_written: last_wr,
+        });
         let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
             BusMa(dec.target.0.max(0))
         } else if matches!(req.kind, CutKind::Emerg { .. }) {
@@ -3491,10 +3263,15 @@ impl ControlEngine {
 
         let entering = !self.is_adsp_assist();
         if entering {
+            let pacer = ActuatorPacer::new(ActuatorProfile::for_coproc_svooc(
+                self.policy.vooc_curr_table_type,
+                self.policy.cell_series,
+            ));
             self.enter_phase(
                 ChargePhase::AdspVoocAssist(Box::new(AdspAssistSession {
                     vooc_curr_ma: BusMa(0),
                     ceiling: BusMa(0),
+                    pacer,
                     safety_shadow: KernelSafetyShadowTracker::default(),
                 })),
                 false,
@@ -3531,21 +3308,44 @@ impl ControlEngine {
         });
         let tfg_protect = self.step_tfg_guard(obs, &mut ev, cap, floor);
         let eff_ceil = tfg_protect.map_or(thermal_ceil, |tc| BusMa(thermal_ceil.0.min(tc.0)));
-        let mut vooc_ma = eff_ceil.0.min(cap);
-        if let Some(ks) = ks_limit {
-            vooc_ma = vooc_ma.min(ks.0);
-        }
-        vooc_ma = ((vooc_ma / 100) * 100).max(500).min(cap);
-
-        if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+        let raw_dec = MinArbiter::arbitrate(ArbiterReq {
+            votes: MinVotes {
+                kernel_safety: ks_limit,
+                tfg_protect,
+                thermal: Some(thermal_ceil),
+                cap: Some(BusMa(cap)),
+                ..MinVotes::default()
+            },
+            adjust: 0,
+            wants_write: true,
+            force_write: entering,
+            last_written: BusMa(0),
+        });
+        let hard_cap = ks_limit.map_or(cap, |ks| cap.min(ks.0)).max(0);
+        let vooc_ma = if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+            let prev = adsp.pacer.committed_ma().unwrap_or(i64::MAX);
+            let urgent_cut = ks_limit.is_some() || raw_dec.target.0 < prev;
+            let pd = adsp.pacer.commit(PacerInput {
+                raw_ma: raw_dec.target.0.max(500).min(hard_cap.max(500)),
+                hard_cap_ma: hard_cap,
+                cv_only: false,
+                urgent_cut,
+                now_ms: now,
+            });
             if !entering {
-                for line in adsp.safety_shadow.observe(14, &obs.kernel_safety, BusMa(vooc_ma)) {
+                for line in adsp
+                    .safety_shadow
+                    .observe(14, &obs.kernel_safety, BusMa(pd.committed_ma))
+                {
                     Self::log(&mut ev, line);
                 }
             }
-            adsp.vooc_curr_ma = BusMa(vooc_ma);
+            adsp.vooc_curr_ma = BusMa(pd.committed_ma);
             adsp.ceiling = eff_ceil;
-        }
+            pd.committed_ma
+        } else {
+            0
+        };
         if entering {
             Self::log(
                 &mut ev,
@@ -3574,16 +3374,17 @@ impl ControlEngine {
             (a.proto, a.ceiling, a.target, a.last_written, a.cv_stage.is_cv_only())
         };
         let exceed = self.batt.vbat_mv - self.eff.volt_max;
-        let (kind, cand, csv_tag, log_prefix) = if is_hard_red {
+        let cut_req = OvervoltCutReq {
+            proto,
+            discharging: self.batt.discharging,
+            ibat_ibus,
+            target,
+            last_written: last_wr,
+        };
+        let (kind, cut_target, csv_tag, log_prefix) = if is_hard_red {
             (
                 CutKind::HardRed,
-                TwoStageArbiter::build_hard_red_cut(
-                    proto,
-                    self.batt.discharging,
-                    ibat_ibus,
-                    target,
-                    last_wr,
-                ),
+                MinArbiter::build_hard_red_cut(cut_req),
                 "HARD_RED",
                 format!(
                     "HARD_RED vbat={} red={} ibat={}",
@@ -3591,20 +3392,13 @@ impl ControlEngine {
                 ),
             )
         } else {
-            let (step_pct, cand) = TwoStageArbiter::build_emerg_cut(
-                proto,
-                self.batt.discharging,
-                exceed,
-                ibat_ibus,
-                target,
-                last_wr,
-            );
+            let (step_pct, cut_target) = MinArbiter::build_emerg_cut(cut_req, exceed);
             (
                 CutKind::Emerg {
                     exceed_mv: exceed,
                     step_pct,
                 },
-                cand,
+                cut_target,
                 "EMERG",
                 format!("EMERG vbat={} vmax={}", self.batt.vbat_mv, self.eff.volt_max),
             )
@@ -3614,7 +3408,7 @@ impl ControlEngine {
             ev,
             CutRequest {
                 kind,
-                cand,
+                cut_target,
                 eff_cap,
                 ceiling,
                 tfg_protect,

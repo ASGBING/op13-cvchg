@@ -317,10 +317,12 @@ verify_rust_bin() {
 verify_rust_arch_invariants() {
     local fail=0
     local pure_files=(
+        "$REPO_ROOT/src/rust/control/contract.rs"
         "$REPO_ROOT/src/rust/control/engine.rs"
         "$REPO_ROOT/src/rust/control/pid.rs"
         "$REPO_ROOT/src/rust/control/proto.rs"
         "$REPO_ROOT/src/rust/control/arbiter.rs"
+        "$REPO_ROOT/src/rust/control/pacer.rs"
         "$REPO_ROOT/src/rust/control/thermal.rs"
         "$REPO_ROOT/src/rust/uv_unlock/policy.rs"
     )

@@ -6,9 +6,7 @@
 // - `PidState`: Stage A PID / CV deadband candidate generator + Stage B arbitration
 
 use crate::config::Config;
-use crate::control::arbiter::{
-    CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource,
-};
+use crate::control::arbiter::{ArbiterReq, MinArbiter, MinVotes, VoteSource};
 use crate::control::proto::{
     FastProto, PpsHoldGuard, PpsVbusFloorGuard, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
     PPS_PRE_WARN_MARGIN_MV,
@@ -56,6 +54,7 @@ pub const COARSE_MAX_LEAD_2S_MA: i64 = 600;
 pub const CP_VBUS_VALID_MIN_MV: i64 = 6500;
 pub const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
 pub const CP_VBUS_WARN_MV: i64 = 9780;
+#[cfg(test)]
 pub const CP_VBUS_SOFT_MAX_MV: i64 = 9850;
 pub const CP_VBUS_FAST_POLL_MARGIN_MV: i64 = 180;
 pub const CP_VBUS_RECOVER_HYST_MV: i64 = 120;
@@ -75,9 +74,9 @@ pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
     vbus_mv >= CP_VBUS_VALID_MIN_MV && vbus_mv < CP_VBUS_VALID_MAX_MV
 }
 
-/// Fixed 11V direct-charge CP VBUS headroom bounds `(vbus_warn_mv, vbus_soft_max_mv)`.
-/// Hardware CP VBUS_OVP (`sc8547d` `0x5a`) is a fixed ~10.0V rail across 1S/2S models regardless of
-/// cell FV, so keeping fixed `9780 / 9850 mV` avoids prematurely clamping lower-FV 1S packs (4.48–4.50V).
+/// Default 11V direct-charge CP VBUS headroom bounds `(vbus_warn_mv, vbus_soft_max_mv)` for tests;
+/// production code derives bounds dynamically from DT `DevicePolicy::cp_vbus_headroom_bounds()`.
+#[cfg(test)]
 pub const fn cp_vbus_headroom_bounds() -> (i64, i64) {
     (CP_VBUS_WARN_MV, CP_VBUS_SOFT_MAX_MV)
 }
@@ -538,6 +537,8 @@ pub struct RegInput<'a> {
     pub series: CellSeries,
     pub vbat: CellMv,
     pub vbus_mv: i64,
+    /// DT-driven CP VBUS headroom warning threshold (mV); 0 defaults to `CP_VBUS_WARN_MV` (9780 mV).
+    pub vbus_warn_mv: i64,
     pub ibat_ibus: BusMa,
     pub soc: i64,
     pub discharging: bool,
@@ -644,15 +645,19 @@ impl PidState {
         self.ratchet.latch_hard_red(cut_target, permanent_cv, now_t)
     }
 
-    /// Generate the Stage A stateful candidate for this tick.
+    /// Compute the voltage/CV voter ceiling for this tick before unconditional `MinArbiter`.
     /// Callers must invoke `observe_dynamics()` exactly once per tick before calling this method.
-    fn generate_stage_a_candidate(&mut self, inp: &RegInput<'_>) -> (StageACandidate, bool) {
+    fn compute_voltage_cv_vote(&mut self, inp: &RegInput<'_>) -> (BusMa, i64, bool, bool, bool) {
         let dt_ms = inp.dt_ms.max(1);
         let (vbat, target, eff, g) = (inp.vbat.0, inp.target.0, inp.eff, inp.gauge);
         let pps_env = inp.pps_env.map(|v| v.0).unwrap_or(0);
         let error = eff.setpoint - vbat;
 
-        let (vbus_warn, _) = cp_vbus_headroom_bounds();
+        let vbus_warn = if inp.vbus_warn_mv > 0 {
+            inp.vbus_warn_mv
+        } else {
+            CP_VBUS_WARN_MV
+        };
         let vbus_in_band = inp.v_high_ok
             && !inp.discharging
             && inp.ibat_ibus.0 >= 500
@@ -741,33 +746,23 @@ impl PidState {
             }
         }
 
+        let fold_env = |t: i64| -> BusMa {
+            if pps_env > 0 {
+                BusMa(t.min(pps_env).max(0))
+            } else {
+                BusMa(t.max(0))
+            }
+        };
+
         if inp.cv_only && target < 300 && vbat < eff.setpoint && adjust == 0 {
             self.pps_hold.clear();
             self.pps_floor.clear();
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PidStep,
-                    target: BusMa(300),
-                    adjust,
-                    wants_write: true,
-                    force_write: false,
-                },
-                false,
-            );
+            return (fold_env(300), adjust, true, false, false);
         }
 
         if let Some(force_write) = self.pps_hold.should_hold(inp, adjust, dt_ms, self.ir_drop_hold) {
             self.pps_floor.clear();
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PpsHold,
-                    target: BusMa(target.max(0)),
-                    adjust,
-                    wants_write: true,
-                    force_write,
-                },
-                false,
-            );
+            return (BusMa(target.max(0)), adjust, true, force_write, false);
         }
 
         if adjust != 0 {
@@ -842,82 +837,46 @@ impl PidState {
             if adjust > 0 {
                 self.pps_hold.arm_after_raise(inp, next, self.ir_drop_hold);
             }
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PidStep,
-                    target: BusMa(next.max(0)),
-                    adjust,
-                    wants_write: true,
-                    force_write: false,
-                },
-                false,
-            );
+            return (fold_env(next), adjust, true, false, false);
         }
 
         let hyst = PpsHoldGuard::hyst_ma(inp, self.ir_drop_hold);
         if pps_env > 0 && target > pps_env + hyst {
             self.pps_floor.clear();
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PidStep,
-                    target: BusMa(pps_env.max(0)),
-                    adjust,
-                    wants_write: true,
-                    force_write: false,
-                },
-                false,
-            );
+            return (BusMa(pps_env.max(0)), adjust, true, false, false);
         }
         if let Some(relief) = self
             .pps_floor
             .evaluate(inp, dt_ms, vbus_hold_raise, self.ratchet.cap)
         {
             self.pps_hold.clear();
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PidStep,
-                    target: relief,
-                    adjust,
-                    wants_write: true,
-                    force_write: false,
-                },
-                true,
-            );
+            return (fold_env(relief.0), adjust, true, false, true);
         }
         if inp.last_written.0 < 0 {
-            return (
-                StageACandidate {
-                    kind: CandidateKind::PidStep,
-                    target: BusMa(target.max(0)),
-                    adjust,
-                    wants_write: true,
-                    force_write: true,
-                },
-                false,
-            );
+            return (fold_env(target), adjust, true, true, false);
         }
-        (
-            StageACandidate {
-                kind: if pps_env > 0 { CandidateKind::PpsHold } else { CandidateKind::PidStep },
-                target: BusMa(target.max(0)),
-                adjust,
-                wants_write: false,
-                force_write: false,
-            },
-            false,
-        )
+        (BusMa(target.max(0)), adjust, false, false, false)
     }
 
     pub fn step(&mut self, inp: &RegInput<'_>) -> PidOutput {
-        let (cand, raw_floor_relief) = self.generate_stage_a_candidate(inp);
-        let votes = StageBVotes {
-            cap: Some(inp.cap),
-            tfg_protect: inp.tfg_protect,
-            thermal: Some(inp.thermal_ceil),
-            pps_env: inp.pps_env,
-            kernel_safety: inp.kernel_safety,
-        };
-        let dec = TwoStageArbiter::arbitrate(cand, votes, inp.last_written);
+        let (cv_target, adjust, wants_write, force_write, raw_floor_relief) =
+            self.compute_voltage_cv_vote(inp);
+        let dec = MinArbiter::arbitrate(ArbiterReq {
+            votes: MinVotes {
+                kernel_safety: inp.kernel_safety,
+                failsafe: None,
+                cp_headroom: None,
+                tfg_protect: inp.tfg_protect,
+                thermal: Some(inp.thermal_ceil),
+                overvolt_cut: None,
+                voltage_cv: Some(cv_target),
+                cap: Some(inp.cap),
+            },
+            adjust,
+            wants_write,
+            force_write,
+            last_written: inp.last_written,
+        });
         PidOutput {
             adjust: dec.adjust,
             should_write: dec.should_write,
