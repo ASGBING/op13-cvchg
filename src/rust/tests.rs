@@ -9044,6 +9044,11 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
             pps_cp_max_ma: None,
             vooc_max_w: Some(120),
             over_high_temp: Some(500),
+            ufcs_over_high_temp: Some(500),
+            pps_over_high_temp: None,
+            vbus_ov_thr_mv: None,
+            vooc_curr_table_type: None,
+            soccp_support: false,
         }
     );
 
@@ -11419,8 +11424,15 @@ fn test_uv_dt_ddrc_4band_decoy_6band_mtk_and_poison_guards() {
     assert_eq!(ev3.temp_idx, 0);
     assert_eq!(ev3.vbat0_mv, CellMv(2950));
 
-    // Mismatched battery_type fails closed
+    // G5 (OEM `oplus_get_node_by_type`): unknown battery_type falls back to parent `ddrc_strategy`
+    // when top-level exists, and fails closed once top-level is absent.
+    let fb_spec = probe_dt_spec(&env.dt_root, Some("wrong_batt")).unwrap();
+    assert!(fb_spec.is_top_level);
+    let top_ddrc = env.dt_root.join("soc/oplus,mms_gauge/ddrc_strategy");
+    let top_backup = env.dt_root.join("soc/oplus,mms_gauge/.ddrc_strategy_bak");
+    fs::rename(&top_ddrc, &top_backup).unwrap();
     assert!(probe_dt_spec(&env.dt_root, Some("wrong_batt")).is_err());
+    fs::rename(&top_backup, &top_ddrc).unwrap();
 
     // Poison guards
     assert!(parse_ddrc_table(&[]).is_err());
@@ -12296,6 +12308,158 @@ fn test_real_fcc_and_overview_battery_metrics_in_status() {
         crate::sys::read_trimmed(&env.oplus_mms_gauge_dir.join("item_id")).as_deref(),
         Some("3")
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_commit2_dt_probing_btype_override_g5_fallback_and_39col_batt_fcc() {
+    use crate::device::{probe_cell_series_from_dt, probe_dt_chg_cal, run_recon, DevicePolicy};
+    use crate::units::{CellMv, CellSeries, Temp01C};
+    use crate::uv_unlock::dt::locate_ddrc_dir;
+    use crate::webui::cmd_status;
+
+    let (base, env) = make_temp_env("commit2_dt_uv_fcc");
+
+    // 1. Hyphenated QCOM 6.12+ `pmic-glink` batt_num + `oplus,soccp_support` + `vbus_ov_thr_mv` array
+    //    + `vooc_curr_table_type` + asymmetric UFCS(530)/PPS(510) OVER_HIGH + `<battery_type>` override
+    clear_mock_dt_and_caches(&env);
+    let bc = env.dt_root.join("soc/pmic-glink/qcom,battery_charger");
+    write_fdt_u32_arr(&bc.join("oplus,batt_num"), &[2]);
+    fs::write(bc.join("oplus,soccp_support"), b"").unwrap();
+
+    let ufcs = env.dt_root.join("soc/oplus,ufcs_charge");
+    write_fdt_u32_arr(&ufcs.join("oplus,ufcs_full_normal_sw_vbat"), &[4500]);
+    write_fdt_u32_arr(
+        &ufcs.join("ufcs_charge_third_strategy/oplus,temp_range"),
+        &[0, 120, 440, 530],
+    );
+    // `<battery_type>` child override beats parent (mirrors `oplus_get_node_by_type`)
+    write_fdt_u32_arr(
+        &ufcs.join("silicon_p_dodge/oplus,ufcs_full_normal_sw_vbat"),
+        &[4560],
+    );
+    let pps = env.dt_root.join("soc/oplus,pps_charge");
+    write_fdt_u32_arr(
+        &pps.join("pps_charge_third_strategy/oplus,temp_range"),
+        &[0, 120, 440, 510],
+    );
+    let vooc = env.dt_root.join("soc/oplus,vooc");
+    write_fdt_u32_arr(&vooc.join("oplus,vooc_curr_table_type"), &[2]);
+    let wired = env.dt_root.join("soc/oplus,wired");
+    write_fdt_u32_arr(&wired.join("oplus_spec,vbus_ov_thr_mv"), &[10500, 10500]);
+    fs::write(env.batt_dir.join("battery_type"), "silicon_p_dodge\n").unwrap();
+
+    let (series, spath) = probe_cell_series_from_dt(&env).expect("pmic-glink batt_num");
+    assert_eq!(series, 2);
+    assert!(spath.to_string_lossy().contains("pmic-glink"));
+
+    let cal = probe_dt_chg_cal(&env);
+    assert_eq!(
+        cal.ufcs_sw_vbat,
+        Some(4560),
+        "battery_type child must beat parent 4500"
+    );
+    assert_eq!(cal.ufcs_over_high_temp, Some(530));
+    assert_eq!(cal.pps_over_high_temp, Some(510));
+    assert_eq!(
+        cal.over_high_temp,
+        Some(510),
+        "overall OVER_HIGH must take conservative min"
+    );
+    assert_eq!(cal.vbus_ov_thr_mv, Some(10500));
+    assert_eq!(cal.vooc_curr_table_type, Some(2));
+    assert!(cal.soccp_support);
+
+    let pol = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol.cell_series, CellSeries::S2);
+    assert_eq!(pol.fv_default, CellMv(4560));
+    assert_eq!(pol.over_high_temp, Temp01C(510));
+    assert_eq!(pol.over_high_temp_for_proto(15), Temp01C(530));
+    assert_eq!(pol.over_high_temp_for_proto(8), Temp01C(510));
+    assert_eq!(pol.over_high_temp_for_proto(14), Temp01C(510));
+    assert_eq!(pol.vbus_ov_thr_mv, 10500);
+    assert_eq!(pol.cp_vbus_headroom_bounds(), (9280, 9350));
+    assert_eq!(pol.vooc_curr_table_type, Some(2));
+    assert!(pol.soccp_support);
+
+    // Cache upgrade invalidation: legacy v2.5 cache lacking `vbus_ov=` auto-reprobes
+    fs::write(
+        env.dt_chg_fv_cache_file(),
+        "ufcs_sw=4500 pps_sw=4500 pps_nh=4480 ufcs_ma=9100 pps_ma=5000 pps_cp_ma=13700 vooc_w=100 over_hi=530\n",
+    )
+    .unwrap();
+    let pol_re = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_re.vbus_ov_thr_mv, 10500);
+    assert_eq!(pol_re.over_high_temp, Temp01C(510));
+    assert!(pol_re.soccp_support);
+
+    let recon = run_recon(&env);
+    assert!(recon.contains("dt_ufcs_over_high_temp=530\n"), "{}", recon);
+    assert!(recon.contains("dt_pps_over_high_temp=510\n"), "{}", recon);
+    assert!(recon.contains("dt_vbus_ov_thr_mv=10500\n"), "{}", recon);
+    assert!(
+        recon.contains("cp_vbus_headroom_mv=9280/9350\n"),
+        "{}",
+        recon
+    );
+    assert!(recon.contains("dt_vooc_curr_table_type=2\n"), "{}", recon);
+    assert!(recon.contains("dt_soccp_support=1\n"), "{}", recon);
+
+    // 13V rail still clamps CP headroom to (9780, 9850); depth-6 MTK gauge path works
+    clear_mock_dt_and_caches(&env);
+    let mtk_gauge = env.dt_root.join("soc/i2c@1100/sub/bus/cw2217@64");
+    write_fdt_u32_arr(&mtk_gauge.join("oplus,batt_num"), &[1]);
+    write_fdt_u32_arr(
+        &env.dt_root.join("soc/oplus,wired/oplus_spec,vbus_ov_thr_mv"),
+        &[13000, 13000, 13000],
+    );
+    let (mtk_series, _) = probe_cell_series_from_dt(&env).expect("depth-6 MTK batt_num");
+    assert_eq!(mtk_series, 1);
+    let pol_13v = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_13v.vbus_ov_thr_mv, 13000);
+    assert_eq!(pol_13v.cp_vbus_headroom_bounds(), (9780, 9850));
+
+    // 2. G5 parent `ddrc_strategy` fallback (RMX5200 mixed parent v2 + child v1 DTBO)
+    let gauge = env.dt_root.join("soc/oplus,mms_gauge");
+    fs::create_dir_all(gauge.join("ddrc_strategy")).unwrap();
+    fs::create_dir_all(gauge.join("silicon_p_dodge/ddrc_strategy")).unwrap();
+    let (fb_dir, fb_node, fb_top, _) =
+        locate_ddrc_dir(&gauge, Some("silicon_other")).expect("parent fallback");
+    assert!(fb_top);
+    assert_eq!(fb_node, "silicon_other");
+    assert_eq!(fb_dir, gauge.join("ddrc_strategy"));
+    fs::remove_dir_all(gauge.join("ddrc_strategy")).unwrap();
+    assert!(
+        locate_ddrc_dir(&gauge, Some("silicon_other")).is_err(),
+        "must still fail closed when neither child nor parent exists"
+    );
+
+    // 3. 39-col battery_log (no batt_rm / batt_fcc cols) falls back cleanly to sysfs battery_fcc/charge_full
+    fs::write(
+        &env.head_file,
+        "vbat_mv,ibat_ma,ui_soc,batt_soc,batt_temp,shell_temp,wired_online,charge_type,wired_vbus_mv,batt_soh\n",
+    )
+    .unwrap();
+    fs::write(
+        &env.content_file,
+        "4100,-500,80,80,280,275,1,15,8200,98\n",
+    )
+    .unwrap();
+    let _ = fs::remove_file(env.fcc_cache_file());
+    fs::write(env.batt_dir.join("battery_rm"), "4390\n").unwrap();
+    fs::write(env.batt_dir.join("battery_fcc"), "4830\n").unwrap();
+    let st_sysfs = cmd_status(&env);
+    assert!(st_sysfs.contains("BATT_RM=4390\n"), "{}", st_sysfs);
+    assert!(st_sysfs.contains("BATT_FCC=4830\n"), "{}", st_sysfs);
+    assert!(st_sysfs.contains("BATT_REAL_FCC=4830\n"), "{}", st_sysfs);
+
+    // When battery_fcc is absent, falls back to power_supply/battery/charge_full (uAh -> mAh)
+    let _ = fs::remove_file(env.batt_dir.join("battery_fcc"));
+    let _ = fs::remove_file(env.fcc_cache_file());
+    fs::write(env.ps_batt_dir.join("charge_full"), "4790000\n").unwrap();
+    let st_ps = cmd_status(&env);
+    assert!(st_ps.contains("BATT_FCC=4790\n"), "{}", st_ps);
 
     let _ = fs::remove_dir_all(&base);
 }

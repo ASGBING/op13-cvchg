@@ -223,7 +223,26 @@ pub fn cmd_status(env: &SysEnv) -> String {
             .filter(|&v| v >= 0)
             .unwrap_or(batt_rm)
     };
+    let batt_fcc = if batt_fcc > 0 {
+        batt_fcc
+    } else {
+        read_trimmed(&env.batt_dir.join("battery_fcc"))
+            .and_then(|s| parse_i64_strict(&s))
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                read_trimmed(&env.ps_batt_dir.join("charge_full"))
+                    .and_then(|s| parse_i64_strict(&s))
+                    .map(|raw| if raw > 20_000 { raw / 1000 } else { raw })
+                    .filter(|&v| (500..=20_000).contains(&v))
+            })
+            .unwrap_or(batt_fcc)
+    };
     let (batt_real_fcc, batt_real_fcc_src) = read_real_fcc(env, (batt_fcc > 0).then_some(batt_fcc));
+    let batt_fcc = if batt_fcc > 0 {
+        batt_fcc
+    } else {
+        batt_real_fcc.filter(|&v| v > 0).unwrap_or(0)
+    };
     let batt_real_fcc_str = batt_real_fcc.map_or_else(String::new, |v| v.to_string());
     let batt_cycle_opt = read_trimmed(&env.batt_dir.join("battery_cc"))
         .and_then(|s| parse_i64_strict(&s))
@@ -563,8 +582,8 @@ pub fn cmd_status(env: &SysEnv) -> String {
     } else {
         ws_parsed
             .as_ref()
-            .and_then(|w| w.captured_over_high_temp(None))
-            .unwrap_or(policy.over_high_temp)
+            .and_then(|w| w.captured_over_high_temp((chgtype > 0).then_some(chgtype)))
+            .unwrap_or_else(|| policy.over_high_temp_for_proto(chgtype))
     };
     // Unified safe temperature ceiling (`495` = 49.5°C across all devices & protocols).
     let policy_engage_max = effective_temp_bounds_with_svooc(
