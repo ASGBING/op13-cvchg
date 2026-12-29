@@ -3,16 +3,12 @@
 // relative Timer Reset / full-charge termination trackers & ladder_hook gating.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
 use crate::config::Config;
 use crate::control::proto::FastProto;
 use crate::device::DevicePolicy;
 use crate::sys::{
-    parse_i64_strict, parse_ufcs_cap_voters, parse_votable_status_line, read_full, read_trimmed,
-    BatteryLog, SysEnv, VotableStatusLine,
+    parse_i64_strict, parse_votable_status_line, BatteryLog, VotableStatusLine,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 
@@ -327,11 +323,6 @@ pub fn parse_warm_stat(raw: &str) -> Option<WarmStat> {
     })
 }
 
-pub fn read_warm_stat(env: &SysEnv) -> Option<WarmStat> {
-    let raw = read_trimmed(&env.cvchg_param_dir.join("warm_stat"))?;
-    parse_warm_stat(&raw)
-}
-
 /// Parsed kernel `/sys/module/cvchg/parameters/svooc_stat` (18-col ABI=7, or legacy 19/16/13-col).
 /// ABI=7 format: `curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi pcc_bypass vphy_warm_act txbuff_ok init_orig init_sent`
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -445,11 +436,6 @@ pub fn parse_svooc_stat(raw: &str) -> Option<SvoocStat> {
     })
 }
 
-pub fn read_svooc_stat(env: &SysEnv) -> Option<SvoocStat> {
-    let raw = read_trimmed(&env.cvchg_param_dir.join("svooc_stat"))?;
-    parse_svooc_stat(&raw)
-}
-
 /// Read-only battery protection-board fuel-gauge die temperature (`T_FG`) reported by `cvchg.ko`.
 /// Format: `ok temp01 seq` (`temp01` in 0.1°C, e.g. `750` = 75.0°C; OEM `TFG_VOTER` hard-cuts at 80.0°C).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -472,11 +458,6 @@ pub fn parse_tfg_stat(raw: &str) -> Option<TfgStat> {
         temp_01c: Temp01C(temp),
         seq: seq as u32,
     })
-}
-
-pub fn read_tfg_stat(env: &SysEnv) -> Option<TfgStat> {
-    let raw = read_trimmed(&env.cvchg_param_dir.join("tfg_stat"))?;
-    parse_tfg_stat(&raw)
 }
 
 /// Parsed kernel `/sys/module/cvchg/parameters/pps_unlock_stat` (8-col ABI>=10).
@@ -601,17 +582,6 @@ pub fn effective_temp_bounds(
     effective_temp_bounds_for_proto(cfg, policy, warm_stat, None)
 }
 
-pub fn read_effective_temp_bounds(
-    env: &SysEnv,
-    cfg: &Config,
-    policy: &DevicePolicy,
-    chgtype: Option<i64>,
-) -> TempBounds {
-    let ws = read_warm_stat(env);
-    let svs = read_svooc_stat(env);
-    effective_temp_bounds_with_svooc(cfg, policy, ws.as_ref(), svs.as_ref(), chgtype)
-}
-
 /// Active OEM hardware/connector safety vote extracted from `*_CURR/status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelSafetyVote {
@@ -708,51 +678,6 @@ pub struct ProtoStatusVotes {
     pub adapter_imax: i64,
     pub ufcs_base_max: i64,
     pub kernel_safety: KernelSafetyParseResult,
-}
-
-/// Read `<UFCS|PPS|VOOC>_CURR/status` once per tick and parse OEM safety voters
-/// (plus UFCS `ADAPTER_IMAX_VOTER` & `BASE_MAX_VOTER`) from the same snapshot.
-pub fn read_proto_status_votes(env: &SysEnv, chgtype: i64) -> ProtoStatusVotes {
-    let Some(proto) = FastProto::from_chgtype(chgtype) else {
-        return ProtoStatusVotes {
-            adapter_imax: 0,
-            ufcs_base_max: 0,
-            kernel_safety: KernelSafetyParseResult {
-                vote: None,
-                malformed_lines: 0,
-                node_missing: true,
-            },
-        };
-    };
-    let path = env.vot_dir.join(proto.votable_node()).join("status");
-    match read_full(&path) {
-        Some(content) => {
-            let (adapter_imax, ufcs_base_max) = if proto == FastProto::Ufcs {
-                parse_ufcs_cap_voters(&content)
-            } else {
-                (0, 0)
-            };
-            ProtoStatusVotes {
-                adapter_imax,
-                ufcs_base_max,
-                kernel_safety: parse_kernel_safety_votes(&content),
-            }
-        }
-        None => ProtoStatusVotes {
-            adapter_imax: 0,
-            ufcs_base_max: 0,
-            kernel_safety: KernelSafetyParseResult {
-                vote: None,
-                malformed_lines: 0,
-                node_missing: true,
-            },
-        },
-    }
-}
-
-#[cfg(test)]
-pub fn read_kernel_safety(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
-    read_proto_status_votes(env, chgtype).kernel_safety
 }
 
 /// Deduplicates active `KERNEL_SAFETY_ACTIVE` and one-shot parse-malformed warning logs.
@@ -1265,10 +1190,4 @@ pub fn should_conservative_engage(
     discharging: bool,
 ) -> bool {
     ibat_ma <= 0 || discharging || vbat_mv >= eff.setpoint - 220 || soc >= 75
-}
-
-/// File metadata fingerprint `(mtime_sec, mtime_nsec, size)` for zero-cost config hot-reload.
-pub fn file_meta_sig(path: &Path) -> Option<(i64, i64, u64)> {
-    let m = fs::metadata(path).ok()?;
-    Some((m.mtime(), m.mtime_nsec(), m.len()))
 }

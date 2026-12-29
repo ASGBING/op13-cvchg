@@ -618,7 +618,7 @@ pub fn detect_voocphy_mode(env: &SysEnv) -> (bool, bool) {
     if let Some(v) = cached_dt_voocphy_support(env) {
         return (v == 2 || v == 3, v == 1);
     }
-    if let Some(st) = crate::control::thresholds::read_svooc_stat(env) {
+    if let Some(st) = crate::control::read_svooc_stat(env) {
         if st.curr_ok && st.ap_seen > 0 {
             return (true, false);
         }

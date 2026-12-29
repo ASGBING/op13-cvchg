@@ -6,6 +6,7 @@
 pub mod arbiter;
 pub mod contract;
 pub mod engine;
+mod io;
 pub mod pacer;
 pub mod pid;
 pub mod proto;
@@ -81,22 +82,27 @@ pub use thermal::{
     thermal_anti_windup_margin, update_cool_mode, TfgGuardState, ThermalInput, ThermalState,
     COOL_ENTER_01C, COOL_EXIT_01C, TFG_HARD_FLOOR_01C,
 };
+#[cfg(test)]
+pub(crate) use io::read_kernel_safety;
+pub(crate) use io::{
+    file_meta_sig, read_effective_temp_bounds, read_proto_status_votes, read_svooc_stat,
+    read_tfg_stat, read_warm_stat,
+};
 pub use thresholds::{
-    effective_temp_bounds_with_svooc, file_meta_sig, parse_pps_unlock_stat, parse_svooc_stat,
-    parse_warm_stat, pps_55w_unlock_active, read_effective_temp_bounds, read_proto_status_votes,
-    read_svooc_stat, read_tfg_stat, read_warm_stat, timer_reset_poll_should_break, LadderMode,
-    SvoocSoftExitTracker, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+    effective_temp_bounds_with_svooc, parse_pps_unlock_stat, parse_svooc_stat, parse_warm_stat,
+    pps_55w_unlock_active, timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
+    SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
 };
 #[cfg(test)]
 pub use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
     desired_ladder_mode, effective_temp_bounds, effective_temp_bounds_for_proto,
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
-    parse_tfg_stat, read_kernel_safety, should_conservative_engage, timer_reset_floor,
-    timer_reset_peak_drop_req, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyShadowTracker, PpsUnlockStat, SustainedPeakTracker, TrThrottleObs,
-    TrThrottleTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
-    TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    parse_tfg_stat, should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req,
+    EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
+    PpsUnlockStat, SustainedPeakTracker, TrThrottleObs, TrThrottleTracker,
+    PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
+    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
 
 use proto::FastProto as ActiveProto;

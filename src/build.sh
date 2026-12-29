@@ -324,6 +324,7 @@ verify_rust_arch_invariants() {
         "$REPO_ROOT/src/rust/control/arbiter.rs"
         "$REPO_ROOT/src/rust/control/pacer.rs"
         "$REPO_ROOT/src/rust/control/thermal.rs"
+        "$REPO_ROOT/src/rust/control/thresholds.rs"
         "$REPO_ROOT/src/rust/control/oem_plant.rs"
         "$REPO_ROOT/src/rust/uv_unlock/policy.rs"
     )
