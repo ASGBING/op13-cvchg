@@ -2797,14 +2797,15 @@ impl ControlEngine {
             }
         }
 
-        // Debounced BUS_DROP (>= 3500ms at 5V)
-        if let Some(out) = self.try_bus_drop(obs, proto, cv_only, target_now, &mut ev) {
-            return out;
-        }
-
-        // Full-charge termination
+        // Full-charge termination (runs before BUS_DROP so SOC=100 cutoff emits TERMINATE)
+        let tail_max_ibus_ma = if proto == FastProto::Ufcs && self.caps.has_ufcs_pr {
+            FullTermTracker::TAIL_MAX_IBUS_UFCS_PR_MA
+        } else {
+            FullTermTracker::TAIL_MAX_IBUS_MA
+        };
         let term = {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
+            let gauge_fresh = a.gauge.fresh;
             a.full_term.step(
                 &self.cfg,
                 &self.eff,
@@ -2814,6 +2815,8 @@ impl ControlEngine {
                     discharging: self.batt.discharging,
                     vbat: CellMv(self.batt.vbat_mv),
                     ibat_ibus,
+                    gauge_fresh,
+                    tail_max_ibus_ma,
                     now_ms: now,
                 },
             )
@@ -2832,6 +2835,11 @@ impl ControlEngine {
                 return self.finish_tick(obs, ev, 0, false);
             }
             FullTermOutcome::None => {}
+        }
+
+        // Debounced BUS_DROP (>= 3500ms at 5V after saw_high_v, regardless of current level)
+        if let Some(out) = self.try_bus_drop(obs, proto, target_now, &mut ev) {
+            return out;
         }
 
         // Pre-clamp `a.target` against Stage B upper bounds before `EMERG` / Stage A so overvolt
@@ -3103,7 +3111,6 @@ impl ControlEngine {
         &mut self,
         obs: &TickObs,
         proto: FastProto,
-        cv_only: bool,
         target_now: BusMa,
         ev: &mut Vec<TickEvent>,
     ) -> Option<TickOutput> {
@@ -3112,8 +3119,11 @@ impl ControlEngine {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
             if a.renegotiate_until_ms == 0 || now >= a.renegotiate_until_ms {
                 a.renegotiate_until_ms = 0;
-                let check = (!cv_only && target_now.0 > 1200) || (cv_only && target_now.0 > 2000);
-                if check && proto.is_bus_drop_vbus(self.batt.wired_vbus_mv, a.saw_high_v) {
+                // Once HV direct-charge (`saw_high_v`) has established, sustained >=3.5s at 5V
+                // indicates CP shutoff / 5V Buck fallback regardless of target current level
+                // (fixes low-current CV 5V hangs such as PJX110 600 mA and PLC110 R2 1423 mA),
+                // while 3.5s debounce still rides through 1-2s SOC=1%/10% transient VBUS dips.
+                if proto.is_bus_drop_vbus(self.batt.wired_vbus_mv, a.saw_high_v) {
                     if a.drop_lo_since_ms == 0 {
                         a.drop_lo_since_ms = now;
                         false
@@ -3142,6 +3152,24 @@ impl ControlEngine {
         if !drop_now || self.session.dropped_to_5v {
             return None;
         }
+        // High-SOC (>=95%) sustained 5V fallback is a clean tail handover to stock 5V Buck
+        // (DoneFull) and must NOT count toward fault `drop_count` / `DropLatched`.
+        if self.batt.ui_soc >= 95 {
+            Self::log(
+                ev,
+                format!(
+                    "TERMINATE_TAIL (high_soc_5v) type={} soc={} temp={} vbus={} target={} -> clean handover to stock buck (no drop_count)",
+                    proto.chgtype(),
+                    self.batt.ui_soc,
+                    self.batt.batt_temp,
+                    self.batt.wired_vbus_mv,
+                    target_now.0
+                ),
+            );
+            self.enter_phase(ChargePhase::Hold(HoldState::DoneFull), false);
+            self.csv(ev, "TERMINATE_TAIL");
+            return Some(self.finish_tick(obs, std::mem::take(ev), 0, false));
+        }
         if let Some(a) = self.active() {
             if a.pid.ratchet.episodes > 0 {
                 if let Some(sc) = a.pid.ratchet.cap {
@@ -3160,11 +3188,12 @@ impl ControlEngine {
         Self::log(
             ev,
             format!(
-                "BUS_DROP high->5V at type={} soc={} temp={} vbus={} count={} -> RELEASE_ALL(keep_thermal)",
+                "BUS_DROP high->5V at type={} soc={} temp={} vbus={} target={} count={} -> RELEASE_ALL(keep_thermal)",
                 proto.chgtype(),
                 self.batt.ui_soc,
                 self.batt.batt_temp,
                 self.batt.wired_vbus_mv,
+                target_now.0,
                 self.session.drop_count
             ),
         );

@@ -637,12 +637,16 @@ fn is_kernel_safety_voter(client: &str) -> bool {
             | "BAD_SUBBOARD_VOTER"
             | "IBUS_OVER_VOTER"
             | "IBAT_OVER_VOTER"
+            | "PPS_IBAT_ABNOR_VOTER"
+            | "VBUS_ADJ_RETRY_VOTER"
             | "SVOOC_CURR_OCP_VOTER"
     ) || client.contains("SUB_BTB")
+        || client.contains("OCPB")
 }
 
-/// Parse OEM hardware/connector thermal safety voters from `<UFCS|PPS>_CURR/status`.
-/// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, `ADAPTER_IMAX_VOTER`, and `BASE_MAX_VOTER` (handled by `power.rs`).
+/// Parse OEM hardware/connector thermal safety voters from `<UFCS|PPS|VOOC>_CURR/status`.
+/// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, `ADAPTER_IMAX_VOTER`,
+///   `BASE_MAX_VOTER`, and `PR_ADAPTER_LIMIT_VOTER` (handled by `power.rs`).
 /// - Ignores non-safety voters (`COOL_DOWN`, `SKIN`, `STEP`, `STRATEGY`, etc.) and `en=0` votes.
 /// - Treats `en=1 && v == 0` as a hard stop (`limit = BusMa(0)`, `hard_stop = true`).
 /// - Fails open on malformed lines (counts `malformed_lines` without freezing charging).
@@ -664,6 +668,7 @@ pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
                 if client == "DEBUG_FORCE_CLIENT"
                     || client == "ADAPTER_IMAX_VOTER"
                     || client == "BASE_MAX_VOTER"
+                    || client == "PR_ADAPTER_LIMIT_VOTER"
                 {
                     continue;
                 }
@@ -1174,18 +1179,25 @@ pub struct FullTermSample {
     pub discharging: bool,
     pub vbat: CellMv,
     pub ibat_ibus: BusMa,
+    pub gauge_fresh: bool,
+    pub tail_max_ibus_ma: i64,
     pub now_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FullTermTracker {
     pub primary_hits: i64,
+    pub last_primary_hit_ms: u64,
     pub tail_since_ms: u64,
 }
 
 impl FullTermTracker {
+    pub const PRIMARY_FRESH_MIN_STEP_MS: u64 = 500;
     pub const TAIL_HOLD_MS: u64 = 30_000;
     pub const TAIL_MAX_IBUS_MA: i64 = 350;
+    /// UFCS PR=1 (`ufcs_pr_set_pdo`) clamps bus current at `>= 500 mA`, so allow tail handover
+    /// up to `550 mA` when `has_ufcs_pr` is active.
+    pub const TAIL_MAX_IBUS_UFCS_PR_MA: i64 = 550;
     pub const TAIL_MIN_SOC: i64 = 98;
     pub const TAIL_VBAT_MARGIN_MV: i64 = 15;
 
@@ -1195,22 +1207,38 @@ impl FullTermTracker {
         eff: &EffThresholds,
         s: FullTermSample,
     ) -> FullTermOutcome {
-        // 1. Primary termination (Scheme A: unified 11V bus-equivalent current `ibat_ibus <= cfg.term_curr`)
+        // 1. Primary termination (Scheme A: unified 11V bus-equivalent current `ibat_ibus <= cfg.term_curr`),
+        //    deduplicated across fresh fuel-gauge frames (or full `gauge_rate` cadence for flat steady
+        //    readings) so 200ms CV ticks cannot fire `TERM_COUNT=3` in 0.4s on a single 1s stale sample.
         if s.ui_soc >= cfg.term_soc && !s.discharging && s.ibat_ibus.0 <= cfg.term_curr {
-            self.primary_hits += 1;
-            if self.primary_hits >= cfg.term_count {
-                return FullTermOutcome::Primary;
+            let stale_step_ms = (cfg.gauge_rate as u64).saturating_sub(100).max(800);
+            let step_ms = s.now_ms.saturating_sub(self.last_primary_hit_ms);
+            let count_this_tick = self.primary_hits == 0
+                || (s.gauge_fresh && step_ms >= Self::PRIMARY_FRESH_MIN_STEP_MS)
+                || step_ms >= stale_step_ms;
+            if count_this_tick {
+                self.primary_hits += 1;
+                self.last_primary_hit_ms = s.now_ms;
+                if self.primary_hits >= cfg.term_count {
+                    return FullTermOutcome::Primary;
+                }
             }
         } else {
             self.primary_hits = 0;
+            self.last_primary_hit_ms = 0;
         }
 
         // 2. Fallback anti-hang tail handover to stock 5V Buck trickle
+        let tail_max = if s.tail_max_ibus_ma > 0 {
+            s.tail_max_ibus_ma
+        } else {
+            Self::TAIL_MAX_IBUS_MA
+        };
         if s.cv_only
             && s.ui_soc >= Self::TAIL_MIN_SOC
             && !s.discharging
             && s.vbat.0 >= eff.setpoint - Self::TAIL_VBAT_MARGIN_MV
-            && s.ibat_ibus.0 <= Self::TAIL_MAX_IBUS_MA
+            && s.ibat_ibus.0 <= tail_max
         {
             if self.tail_since_ms == 0 {
                 self.tail_since_ms = s.now_ms;

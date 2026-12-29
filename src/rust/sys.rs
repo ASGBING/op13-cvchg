@@ -1588,8 +1588,10 @@ pub fn parse_votable_status_line(raw: &str) -> VotableStatusLine<'_> {
     }
 }
 
-/// Single-pass parser extracting `(ADAPTER_IMAX_VOTER, BASE_MAX_VOTER)` (`en=1 && v > 0`)
-/// from a `UFCS_CURR/status` snapshot.
+/// Single-pass parser extracting `(ADAPTER_IMAX_VOTER, min(BASE_MAX_VOTER, PR_ADAPTER_LIMIT_VOTER))`
+/// (`en=1 && v > 0`) from a `UFCS_CURR/status` snapshot.
+/// Including `PR_ADAPTER_LIMIT_VOTER` (UFCS PR=1 120s adapter thermal limit) prevents `force_active=1`
+/// from silently masking OEM PR adapter ceilings.
 pub fn parse_ufcs_cap_voters(content: &str) -> (i64, i64) {
     let mut adapter_imax = 0;
     let mut ufcs_base_max = 0;
@@ -1603,8 +1605,12 @@ pub fn parse_ufcs_cap_voters(content: &str) -> (i64, i64) {
             if enabled && val > 0 {
                 if client == "ADAPTER_IMAX_VOTER" {
                     adapter_imax = val;
-                } else if client == "BASE_MAX_VOTER" {
-                    ufcs_base_max = val;
+                } else if client == "BASE_MAX_VOTER" || client == "PR_ADAPTER_LIMIT_VOTER" {
+                    ufcs_base_max = if ufcs_base_max > 0 {
+                        ufcs_base_max.min(val)
+                    } else {
+                        val
+                    };
                 }
             }
         }

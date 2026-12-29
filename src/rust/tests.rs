@@ -3541,20 +3541,20 @@ fn test_phase3_cv_deadband_soft_ratchet_dual_term_and_1s_di_ibus() {
     let mut ft = FullTermTracker::default();
     // 1S cell 2600mA -> ibat_ibus=1300 > 1100 -> no primary cutoff
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), now_ms: 1000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 1000 }),
         FullTermOutcome::None
     );
-    // 1S cell 2000mA -> ibat_ibus=1000 <= 1100 -> Primary after 3 ticks
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), now_ms: 2000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), now_ms: 3000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), now_ms: 4000 }), FullTermOutcome::Primary);
+    // 1S cell 2000mA -> ibat_ibus=1000 <= 1100 -> Primary after 3 fresh/spaced ticks
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 2000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 3000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 4000 }), FullTermOutcome::Primary);
 
     // Tail fallback at SOC=98, cv_only=true, vbat >= setpoint - 15, ibat_ibus <= 350 for 30s
     ft = FullTermTracker::default();
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), now_ms: 10_000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), now_ms: 39_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 10_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 39_000 }), FullTermOutcome::None);
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), now_ms: 40_000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 40_000 }),
         FullTermOutcome::TailFallback { duration_ms: 30_000 }
     );
 
@@ -12462,4 +12462,173 @@ fn test_commit2_dt_probing_btype_override_g5_fallback_and_39col_batt_fcc() {
     assert!(st_ps.contains("BATT_FCC=4790\n"), "{}", st_ps);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_commit3_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
+    use crate::control::thresholds::parse_kernel_safety_votes;
+    use crate::control::{ControlEngine, TickEvent, TickObs};
+    use crate::sys::{parse_ufcs_cap_voters, BatteryLog};
+
+    // 1. Cat E: PLC110 R1/R3 200ms CV ticks reading a single 1s stale gauge sample MUST NOT
+    //    falsely terminate in 0.4s; recovery resets counter, while 3 distinct 1s frames terminate cleanly.
+    let cfg = Config::default();
+    let eff = compute_eff_thresholds(&cfg, 15);
+    let mut ft = FullTermTracker::default();
+    let mk_s = |now_ms: u64, ibat: i64, fresh: bool| FullTermSample {
+        cv_only: true,
+        ui_soc: 100,
+        discharging: false,
+        vbat: CellMv(4532),
+        ibat_ibus: BusMa(ibat),
+        gauge_fresh: fresh,
+        tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA,
+        now_ms,
+    };
+    // PLC110 R3 replay: 3 ticks over 408ms on 1 stale frame (710 mA) -> stays at 1/3, then 1394 mA resets!
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_000, 710, true)), FullTermOutcome::None);
+    assert_eq!(ft.primary_hits, 1);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_204, 710, false)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_408, 710, false)), FullTermOutcome::None);
+    assert_eq!(ft.primary_hits, 1, "stale 200ms ticks must not double-count single 1s frame");
+    // Even 200ms async vbat wiggle (`fresh=true` at +200ms) must not double-count
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_600, 710, false)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_800, 1394, true)), FullTermOutcome::None);
+    assert_eq!(ft.primary_hits, 0, "current bounce above term_curr must reset primary_hits");
+
+    // Genuine termination across 3 distinct 1s gauge cycles (~2.0s) succeeds
+    assert_eq!(ft.step(&cfg, &eff, mk_s(20_000, 889, true)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(20_200, 889, false)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(21_000, 885, true)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(21_200, 885, false)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(22_000, 880, true)), FullTermOutcome::Primary);
+
+    // UFCS PR=1 550mA tail fallback succeeds where 350mA would hang above 500mA hardware floor
+    let mut ft_pr = FullTermTracker::default();
+    let mk_pr = |now_ms: u64| FullTermSample {
+        cv_only: true,
+        ui_soc: 99,
+        discharging: false,
+        vbat: CellMv(4550),
+        ibat_ibus: BusMa(520),
+        gauge_fresh: true,
+        tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_UFCS_PR_MA,
+        now_ms,
+    };
+    assert_eq!(ft_pr.step(&cfg, &eff, mk_pr(10_000)), FullTermOutcome::None);
+    assert_eq!(
+        ft_pr.step(&cfg, &eff, mk_pr(40_000)),
+        FullTermOutcome::TailFallback { duration_ms: 30_000 }
+    );
+
+    // 2. Cat G: Low-current CV sustained 5V drop
+    let policy = DevicePolicy::op13_baseline();
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        has_ufcs_disable: true,
+        has_vooc_disable: true,
+        has_pps_disable: true,
+        ..PlatformCaps::default()
+    };
+    let mk_obs = |now_ms: u64, soc: i64, vbus: i64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: soc,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 320,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // 2a. PLC110 R2 scenario: SOC=97% CV low-current (target<=2000mA) drops to 5131mV >= 3.5s
+    //     -> clean DoneFull tail handover with drop_count == 0 (never latched as fault)!
+    let (mut eng_hi, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_hi.step_tick(&mk_obs(1000, 97, 9010, 4555, 1400));
+    assert!(eng_hi.is_engaged());
+    // Transient 2s dip must NOT trigger handover
+    let _ = eng_hi.step_tick(&mk_obs(2000, 97, 5131, 4500, 900));
+    let _ = eng_hi.step_tick(&mk_obs(4000, 97, 5131, 4500, 900));
+    assert!(eng_hi.is_engaged(), "2s dip must survive 3.5s debounce");
+    // Sustained >=3.5s at 5131mV -> clean TERMINATE_TAIL -> DoneFull, drop_count stays 0
+    let out_tail = eng_hi.step_tick(&mk_obs(5600, 97, 5131, 4500, 900));
+    assert_eq!(eng_hi.phase_name(), "done_full");
+    assert_eq!(eng_hi.state_snapshot().drop_count, 0);
+    assert!(
+        out_tail
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(m) if m.contains("TERMINATE_TAIL (high_soc_5v)"))),
+        "expected clean high_soc_5v handover log: {:?}",
+        out_tail.events
+    );
+
+    // 2b. PJX110 #13 scenario: SOC=93% (<95%) CV low-current (target=600mA <= 2000mA) drops to 5121mV >= 3.5s
+    //     -> MUST release via BUS_DROP and increment drop_count!
+    let (mut eng_lo, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
+    let _ = eng_lo.step_tick(&mk_obs(1000, 93, 8663, 4555, 600));
+    assert!(eng_lo.is_engaged());
+    let _ = eng_lo.step_tick(&mk_obs(2000, 93, 5121, 4480, 400));
+    let out_drop = eng_lo.step_tick(&mk_obs(5600, 93, 5121, 4480, 400));
+    assert_eq!(eng_lo.phase_name(), "idle");
+    assert_eq!(eng_lo.state_snapshot().drop_count, 1);
+    assert!(
+        out_drop
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(m) if m.contains("BUS_DROP high->5V"))),
+        "SOC<95 low-current 5V drop must emit BUS_DROP: {:?}",
+        out_drop.events
+    );
+
+    // 2c. SOC=10% transient 2s VBUS dip (PLC110 R3 / RMX5200 1%) survives with zero BUS_DROP
+    let (mut eng_dip, _) = ControlEngine::new(cfg, policy, caps, true);
+    let _ = eng_dip.step_tick(&mk_obs(1000, 10, 8200, 3900, 8000));
+    let _ = eng_dip.step_tick(&mk_obs(2000, 10, 5314, 3850, 2000));
+    let _ = eng_dip.step_tick(&mk_obs(3500, 10, 4771, 3820, 1500));
+    let _ = eng_dip.step_tick(&mk_obs(4500, 10, 7857, 3880, 7500));
+    assert!(eng_dip.is_engaged());
+    assert_eq!(eng_dip.state_snapshot().drop_count, 0);
+
+    // 3. Expanded OEM voters: PR_ADAPTER_LIMIT_VOTER as cap voter; PPS_IBAT_ABNOR / VBUS_ADJ_RETRY / OCPB as safety
+    let ufcs_st = "\
+UFCS_CURR: ADAPTER_IMAX_VOTER:\t\ten=1 v=9100\n\
+UFCS_CURR: BASE_MAX_VOTER:\t\ten=1 v=7500\n\
+UFCS_CURR: PR_ADAPTER_LIMIT_VOTER:\ten=1 v=5000\n\
+UFCS_CURR: OCPB_OPLUS_STG_VOTER:\ten=1 v=4200\n";
+    assert_eq!(parse_ufcs_cap_voters(ufcs_st), (9100, 5000));
+    let ks_ufcs = parse_kernel_safety_votes(ufcs_st);
+    assert_eq!(
+        ks_ufcs.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
+        Some(("OCPB_OPLUS_STG_VOTER", BusMa(4200)))
+    );
+
+    let pps_st = "PPS_CURR: PPS_IBAT_ABNOR_VOTER:\ten=1 v=2000\n";
+    let ks_pps = parse_kernel_safety_votes(pps_st);
+    assert_eq!(
+        ks_pps.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
+        Some(("PPS_IBAT_ABNOR_VOTER", BusMa(2000)))
+    );
+
+    let vooc_st = "VOOC_CURR: VBUS_ADJ_RETRY_VOTER:\ten=1 v=3000\n";
+    let ks_vooc = parse_kernel_safety_votes(vooc_st);
+    assert_eq!(
+        ks_vooc.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
+        Some(("VBUS_ADJ_RETRY_VOTER", BusMa(3000)))
+    );
 }

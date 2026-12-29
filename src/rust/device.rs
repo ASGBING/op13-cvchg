@@ -2061,6 +2061,8 @@ pub fn run_recon(env: &SysEnv) -> String {
                 out.push_str(&format!("ufcs_adapter_imax_line={}\n", line.trim()));
             } else if line.contains("BASE_MAX_VOTER") {
                 out.push_str(&format!("ufcs_base_max_line={}\n", line.trim()));
+            } else if line.contains("PR_ADAPTER_LIMIT_VOTER") {
+                out.push_str(&format!("ufcs_pr_adapter_limit_line={}\n", line.trim()));
             }
         }
     }
