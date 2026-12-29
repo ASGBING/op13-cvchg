@@ -566,7 +566,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let policy_warm_target = if svooc_active_policy {
         svs_parsed
             .as_ref()
-            .and_then(crate::control::thresholds::SvoocStat::captured_warm_target)
+            .and_then(crate::control::SvoocStat::captured_warm_target)
             .unwrap_or_else(|| crate::units::Temp01C(policy.warm_target_temp.0.min(495)))
     } else {
         ws_parsed
@@ -577,7 +577,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let policy_over_high = if svooc_active_policy {
         svs_parsed
             .as_ref()
-            .and_then(crate::control::thresholds::SvoocStat::captured_warm_hi)
+            .and_then(crate::control::SvoocStat::captured_warm_hi)
             .unwrap_or_else(|| crate::units::Temp01C(policy.over_high_temp.0.min(500)))
     } else {
         ws_parsed

@@ -1362,20 +1362,20 @@ fn test_phase3_cv_deadband_soft_ratchet_dual_term_and_1s_di_ibus() {
     let mut ft = FullTermTracker::default();
     // 1S cell 2600mA -> ibat_ibus=1300 > 1100 -> no primary cutoff
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 1000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 1000 }),
         FullTermOutcome::None
     );
     // 1S cell 2000mA -> ibat_ibus=1000 <= 1100 -> Primary after 3 fresh/spaced ticks
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 2000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 3000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 4000 }), FullTermOutcome::Primary);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 2000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 3000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 4000 }), FullTermOutcome::Primary);
 
     // Tail fallback at SOC=98, cv_only=true, vbat >= setpoint - 15, ibat_ibus <= 350 for 30s
     ft = FullTermTracker::default();
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 10_000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 39_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 10_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 39_000 }), FullTermOutcome::None);
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { cv_only: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 40_000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 40_000 }),
         FullTermOutcome::TailFallback { duration_ms: 30_000 }
     );
 
@@ -1517,7 +1517,6 @@ fn test_phase3_proto_switch_and_cell_series_hot_reload() {
     assert!(!a.gauge.slow_mode);
     assert!(a.target.0 >= 1700);
 
-    ctl.disarm_cleanup_for_test();
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1749,7 +1748,6 @@ fn test_scheme_c_plus_issue2_pps_screen_on_shunt_and_zone2_transitions() {
     assert!(blog.led_on, "fixture led_on=1 must parse as true");
 
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     // Engage at SOC=84 with target ramped via real ticks, then cross SOC=86 while led_on=true at 4250mV
     let _ = ctl.engine.step_tick(&TickObs {
         now_ms: 1000,
@@ -2078,7 +2076,6 @@ fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_platea
     // ---- Replay #2: 89% high-SOC low-vbat plug-in gentle continuous ramp (via real step_tick) ----
     let (base, env) = make_temp_env("v230_high_soc_ramp");
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let _ = ctl.engine.step_tick(&TickObs {
         now_ms: 1000,
         adapter_power: 100_000,
@@ -2140,7 +2137,7 @@ fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_platea
         }),
         ..TickObs::default()
     });
-    assert!(ctl.engine.state_snapshot().cv_only, "telemetry cv_only reflects CV zone at 4562mV");
+    assert!(ctl.engine.state_snapshot().in_cv_zone, "telemetry cv_only reflects CV zone at 4562mV");
     assert!(ctl.engine.target_ma() < 2300, "over-setpoint must cut below live 2300mA");
     let _ = fs::remove_dir_all(&base);
 
@@ -2318,7 +2315,6 @@ fn test_failsafe_memory_derate_and_two_trip_breaker() {
     //    2nd FAILSAFE -> session breaker latches `PHASE=failsafe_latched`.
     let (base, env) = make_temp_env("fs_memory_breaker");
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64| TickObs {
         now_ms,
         adapter_power: 55_000,
@@ -2580,7 +2576,6 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
     {
         let (base, env) = make_temp_env("audit_fs_latch_1a");
         let mut ctl = Controller::new(env.clone());
-        ctl.disarm_cleanup_for_test();
         let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64| TickObs {
             now_ms,
             usb_online: Some(true),
@@ -2651,7 +2646,6 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
     {
         let (base, env) = make_temp_env("audit_fs_failclosed");
         let mut ctl = Controller::new(env.clone());
-        ctl.disarm_cleanup_for_test();
         let mk_obs = |now_ms: u64, vbat_mv: i64| TickObs {
             now_ms,
             usb_online: Some(true),
@@ -2712,7 +2706,6 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
     {
         let (base, env) = make_temp_env("audit_last_written_sync");
         let mut ctl = Controller::new(env.clone());
-        ctl.disarm_cleanup_for_test();
         let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64| TickObs {
             now_ms,
             usb_online: Some(true),
@@ -3033,8 +3026,8 @@ fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
 
 #[test]
 fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
-    use crate::control::thresholds::SvoocStat;
-    use crate::control::{StartupObs, TickObs, TickOutput};
+    use crate::control::SvoocStat;
+    use crate::control::{ControllerGuard, StartupObs, TickObs, TickOutput};
     use crate::sys::{read_trimmed, BatteryLog};
     use crate::webui::dispatch_webui;
 
@@ -3061,7 +3054,7 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
     // 1. P1 regression: Controller startup `init_session` + first `reconcile(Released)` MUST NOT
     //    wipe pre-armed `svooc_init_cap_ma` back to 0 when AP VOOCPHY + SVOOC_CV_ENABLE=1,
     //    and MUST silently adopt matching pre-armed value without redundant sysfs write.
-    let mut ctl = Controller::new(env.clone());
+    let mut ctl = ControllerGuard::new(env.clone());
     let (init_hw, init_ev) = ctl.engine.init_session(&StartupObs {
         now_ms: 1000,
         dry_run: false,
@@ -3231,7 +3224,7 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
 
 #[test]
 fn test_svooc_p0_p1_p2_audit_fixes() {
-    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, SvoocStat};
+    use crate::control::{KernelSafetyParseResult, KernelSafetyVote, SvoocStat};
     use crate::control::{
         parse_svooc_stat, read_effective_temp_bounds, ControlOut, CurrentActuator,
     };
@@ -3312,7 +3305,6 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
     fs::remove_dir_all(env.vot_dir.join("UFCS_CURR")).unwrap();
     fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
     let mut ctl_ap = Controller::new(env.clone());
-    ctl_ap.disarm_cleanup_for_test();
     assert!(
         ctl_ap.check_nodes(),
         "AP-VOOCPHY-only device must pass check_nodes() without UFCS_CURR/PPS_CURR"
@@ -3348,7 +3340,6 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
 
     // 7. ENGAGE merges cp_fault_cap_ma on tick 1; KernelSafety 0mA / 200mA releases SVOOC; 400mA does NOT round up to 500mA
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let sv_fault = Some(SvoocStat {
         curr_ok: true,
         full_ok: true,
@@ -3435,7 +3426,7 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
 
 #[test]
 fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
-    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
+    use crate::control::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
     use crate::control::{parse_tfg_stat, ControlOut, TfgGuardState, ADSP_VOOC_RATCHET_SOC};
 
     // 1. parse_tfg_stat + TfgGuardState smooth derate, hysteresis release & staleness guard
@@ -3507,7 +3498,6 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
     assert!(st_txt.contains("POLICY_ENGAGE_MAX_TEMP=495\n"), "{}", st_txt);
 
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     assert!(ctl.engine.caps.supports_adsp_vooc_assist());
 
     let mk_obs = |now_ms: u64, soc: i64, temp: i64, ibat: i64, ks: Option<i64>| TickObs {
@@ -3656,7 +3646,6 @@ fn test_shell_temp_default_gate_hysteresis_ufcs_and_svooc() {
     fs::write(&env.conf_path, "THERMAL_TARGET=450\nSVOOC_CV_ENABLE=1\n").unwrap();
 
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     assert_eq!(ctl.engine.cfg.shell_temp_inject, 1);
 
     let mk = |now_ms: u64, ct: i64, temp: i64| TickObs {
@@ -4044,7 +4033,7 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
     fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
     fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\nSVOOC_CAP_MAX=7300\n").unwrap();
 
-    let sv_ok = Some(crate::control::thresholds::SvoocStat {
+    let sv_ok = Some(crate::control::SvoocStat {
         curr_ok: true,
         full_ok: true,
         warm_ok: true,
@@ -4058,7 +4047,6 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
         ..Default::default()
     });
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
         now_ms,
         usb_online: Some(true),
@@ -4223,7 +4211,6 @@ fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
     configure_mock_hw(&env, PKX110_HW);
     let _ = fs::remove_file(&env.conf_path);
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
         now_ms,
         usb_online: Some(true),
@@ -4272,7 +4259,7 @@ fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
 
 #[test]
 fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
-    use crate::control::thresholds::SvoocStat;
+    use crate::control::SvoocStat;
 
     let (base, env) = make_temp_env("hook_gates_zero_leak");
     configure_mock_hw(&env, PKG110_HW);
@@ -4295,7 +4282,6 @@ fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
         ..Default::default()
     });
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
 
     let mk = |now_ms: u64, ct: i64, vbus: i64, temp: i64, soc: i64| TickObs {
         now_ms,
@@ -4351,7 +4337,7 @@ fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
 
 #[test]
 fn test_adsp_vooc_assist_tfg_guard_ocp_and_vooc_curr_nodes() {
-    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
+    use crate::control::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
     use crate::control::{ControlOut, TickEvent};
 
     let (base, env) = make_temp_env("adsp_tfg_ocp_nodes");
@@ -4375,7 +4361,6 @@ fn test_adsp_vooc_assist_tfg_guard_ocp_and_vooc_curr_nodes() {
 
     // 2. AdspVoocAssist enforces TfgGuardState & SVOOC_CURR_OCP_VOTER
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let mk = |now_ms: u64, tfg_t: i64, seq: u32, ks_ma: Option<i64>| TickObs {
         now_ms,
         usb_online: Some(true),
@@ -4561,7 +4546,6 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     configure_mock_hw(&env, PKX110_HW);
     let _ = fs::remove_file(&env.conf_path);
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
         now_ms,
         usb_online: Some(true),
@@ -4603,7 +4587,7 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
 
 #[test]
 fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
-    use crate::control::thresholds::{
+    use crate::control::{
         KernelSafetyParseResult, KernelSafetyVote, SvoocSoftExitTracker, SvoocStat, TrVerify,
         TrVerifyOutcome, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
     };
@@ -4719,7 +4703,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
 
     // 2. REAL (dry_run=false) multi-node atomic isolation & clean_unplug_exit cleanup recovery
     let mut ctl_io = Controller::new(env.clone());
-    ctl_io.disarm_cleanup_for_test();
     ctl_io.isolate_competing_proto_for_tr(FastProto::Svooc);
     assert!(ctl_io.temp_isolate_disable_node("VOOC_DISABLE"));
     assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("1"));
@@ -4741,7 +4724,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     // Respect user-disabled protocol (PPS_ENABLE=0 stays disabled after restore)
     fs::write(&env.conf_path, "UFCS_ENABLE=1\nVOOC_ENABLE=1\nPPS_ENABLE=0\nTIMER_RESET_ENABLE=1\n").unwrap();
     let mut ctl_dis = Controller::new(env.clone());
-    ctl_dis.disarm_cleanup_for_test();
     assert!(crate::sys::set_disable_node(&env, "PPS_DISABLE", 1));
     ctl_dis.isolate_competing_proto_for_tr(FastProto::Svooc);
     assert!(ctl_dis.temp_isolate_disable_node("VOOC_DISABLE"));
@@ -4770,7 +4752,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
         ..Default::default()
     };
     let mut ctl_sv = Controller::new(env.clone());
-    ctl_sv.disarm_cleanup_for_test();
     let mk_sv = |now_ms: u64, ibat: i64, temp: i64, st: SvoocStat| TickObs {
         now_ms,
         usb_online: Some(true),
@@ -4801,7 +4782,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     }
     let sv_no_vphy = SvoocStat { vphy_warm_act: false, ..sv_base };
     let mut ctl_sv_ok = Controller::new(env.clone());
-    ctl_sv_ok.disarm_cleanup_for_test();
     for sec in [1u64, 15, 30, 160, 175] {
         let out = ctl_sv_ok.engine.step_tick(&mk_sv(sec * 1000, 8900, 420, sv_base));
         ctl_sv_ok.apply_tick_output(out);
@@ -4880,7 +4860,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
         ..TickObs::default()
     };
     let mut ctl_bad = Controller::new(env.clone());
-    ctl_bad.disarm_cleanup_for_test();
     for sec in [1u64, 15, 30, 160, 175] {
         let out = ctl_bad.engine.step_tick(&mk_ufcs(sec * 1000, 9200, 8900, None));
         ctl_bad.apply_tick_output(out);
@@ -4893,7 +4872,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
         );
     }
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     for sec in [1u64, 15, 30, 160, 175] {
         let out = ctl.engine.step_tick(&mk_ufcs(sec * 1000, 9200, 8900, None));
         ctl.apply_tick_output(out);
@@ -4965,7 +4943,6 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     // 4c. UFCS unified TrVerify: 8s startup grace ignores transient discharging=true, then
     //     40s thermal-saturation non-recovery latches TR_LATCH and blocks further resets.
     let mut ctl_u = Controller::new(env.clone());
-    ctl_u.disarm_cleanup_for_test();
     for sec in (1u64..=25).step_by(2) {
         let _ = ctl_u.engine.step_tick(&mk_ufcs(sec * 1000, 9100, 8900, None));
     }
@@ -5031,7 +5008,7 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
 
 #[test]
 fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
-    use crate::control::thresholds::SvoocStat;
+    use crate::control::SvoocStat;
     use crate::control::TickEvent;
     use crate::sys::{read_trimmed, set_disable_node};
 
@@ -5052,7 +5029,6 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
 
     // 1. restore_temp_proto_disable() retains nodes on failure & succeeds on retry (normal + HT hold)
     let mut ctl_r = Controller::new(env.clone());
-    ctl_r.disarm_cleanup_for_test();
     ctl_r.isolate_competing_proto_for_tr(FastProto::Svooc);
     assert!(ctl_r.temp_isolate_disable_node("VOOC_DISABLE"));
     let ufcs_fa = env.vot_dir.join("UFCS_DISABLE/force_active");
@@ -5076,7 +5052,7 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     let pps_orig = fs::read_to_string(&pps_fa).unwrap();
     fs::remove_file(&pps_fa).unwrap();
     fs::create_dir(&pps_fa).unwrap();
-    ctl_r.engine.phase = ChargePhase::Hold(crate::control::engine::HoldState::HighTemp);
+    ctl_r.engine.phase = ChargePhase::Hold(crate::control::HoldState::HighTemp);
     assert!(!ctl_r.restore_temp_proto_disable());
     assert_eq!(ctl_r.temp_disabled_nodes, vec!["PPS_DISABLE"]);
     assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("0"));
@@ -5235,7 +5211,6 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     env.dry_run = true;
     let arm_svooc_tr = |start_ms: u64, post_ibat: i64| -> Controller {
         let mut ctl = Controller::new(env.clone());
-        ctl.disarm_cleanup_for_test();
         for sec in [1u64, 15, 25] {
             let out = ctl.engine.step_tick(&mk_sv(sec * 1000, 9200, 9000, 4350));
             ctl.apply_tick_output(out);
@@ -5690,7 +5665,7 @@ fn test_pjd110_pps_cv_only_vbus_floor_deadlock_relief_end_to_end() {
     let _ = engine.step_tick(&mk_obs(1_000, 92, 4445, 1320, 8910));
     let _ = engine.step_tick(&mk_obs(2_000, 92, 4450, 1327, 8915));
     let _ = engine.step_tick(&mk_obs(3_000, 92, 4460, 1327, 8925));
-    assert!(engine.state_snapshot().cv_only, "telemetry cv_only reflects CV zone at vbat=4460");
+    assert!(engine.state_snapshot().in_cv_zone, "telemetry cv_only reflects CV zone at vbat=4460");
 
     // Rebound from 4423 -> 4447 while VBUS is STILL above floor (9200mV) triggers predictive brake below 950mA,
     // and then VBUS drops onto the `2*vbat` floor (8894mV) with `ibat=1181..1214mA` (> target + 200mA).
@@ -5859,7 +5834,6 @@ fn test_ufcs_pr_dt_probe_ladder_mode_and_reconciler() {
     let caps = PlatformCaps::probe(&env_pos);
     assert!(caps.has_ufcs_pr);
     let mut ctl = Controller::new(env_pos.clone());
-    ctl.disarm_cleanup_for_test();
     assert!(ctl.engine.caps.has_ufcs_pr);
     let (init_hw, _) = ctl.engine.init_session(&StartupObs {
         now_ms: 1000,
@@ -6007,7 +5981,7 @@ fn test_tr_throttle_tracker_suppresses_temp_switch_dip_and_rising_ramp() {
 
 #[test]
 fn test_audit_fixes_stale_ko_ladder_fallback_dt_neg_cache_svooc_canary_and_fs_piecewise() {
-    use crate::control::thresholds::SvoocStat;
+    use crate::control::SvoocStat;
     use crate::control::{StartupObs, TickObs};
     use crate::service::sync_svooc_init_cap_for;
     use crate::sys::read_trimmed;
@@ -6075,7 +6049,6 @@ fn test_audit_fixes_stale_ko_ladder_fallback_dt_neg_cache_svooc_canary_and_fs_pi
     )
     .unwrap();
     let mut ctl_stale = Controller::new(env.clone());
-    ctl_stale.disarm_cleanup_for_test();
     let (hw0, _) = ctl_stale.engine.init_session(&StartupObs {
         now_ms: 1000,
         dry_run: false,
@@ -6137,7 +6110,6 @@ fn test_audit_fixes_stale_ko_ladder_fallback_dt_neg_cache_svooc_canary_and_fs_pi
         "svooc_canary=1 must prevent sync_svooc_init_cap_for from writing non-zero cap"
     );
     let mut ctl_sv = Controller::new(env.clone());
-    ctl_sv.disarm_cleanup_for_test();
     let sv_ok = Some(SvoocStat {
         curr_ok: true,
         full_ok: true,
@@ -6419,7 +6391,7 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
         night_active: false,
         ..TickObs::default()
     });
-    assert!(eng.state_snapshot().cv_only);
+    assert!(eng.state_snapshot().in_cv_zone);
     assert_eq!(eng.session.thermal.ith_cur, 9100);
 
     // 2. Enter night thermal (`35.0°C`) while `temp=37.3°C >= 35.0°C` -> must anchor immediately
@@ -6879,7 +6851,6 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
 
     // Controller + HwReconciler writes pps_ibat_target_ma=6400 & pps_unlock_55w=1 on PPS engage, clears on unplug
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     let out_eng = ctl.engine.step_tick(&TickObs {
         now_ms: 1000,
         usb_online: Some(true),
@@ -6968,7 +6939,6 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
     let (_, out_st_dis) = dispatch_webui(&env, &["status".into()]);
     assert!(out_st_dis.contains("DYN_CAP=3000\n"), "{}", out_st_dis);
     let mut ctl_dis = Controller::new(env.clone());
-    ctl_dis.disarm_cleanup_for_test();
     let out_dis_tick = ctl_dis.engine.step_tick(&TickObs {
         now_ms: 1000,
         usb_online: Some(true),
@@ -7309,8 +7279,7 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
          1700000212.0,87,4390,1300,370,5000,4,0,stock_tail\n",
     )
     .unwrap();
-    let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
+    let ctl = Controller::new(env.clone());
     ctl.compress_old_csvs();
     assert!(!empty_csv.exists(), "2-line empty CSV must be removed by compress_old_csvs()");
     assert!(
@@ -7543,7 +7512,7 @@ fn test_issue16_active_protos_terminate_tr_grace_plc_and_no_active_duplication()
 
 #[test]
 fn test_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
-    use crate::control::thresholds::parse_kernel_safety_votes;
+    use crate::control::parse_kernel_safety_votes;
     use crate::control::{ControlEngine, TickEvent, TickObs};
     use crate::sys::{parse_ufcs_cap_voters, BatteryLog};
 
@@ -7553,7 +7522,7 @@ fn test_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
     let eff = compute_eff_thresholds(&cfg, 15);
     let mut ft = FullTermTracker::default();
     let mk_s = |now_ms: u64, ibat: i64, fresh: bool| FullTermSample {
-        cv_only: true,
+        in_cv_zone: true,
         ui_soc: 100,
         discharging: false,
         vbat: CellMv(4532),
@@ -7583,7 +7552,7 @@ fn test_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
     // UFCS PR=1 550mA tail fallback succeeds where 350mA would hang above 500mA hardware floor
     let mut ft_pr = FullTermTracker::default();
     let mk_pr = |now_ms: u64| FullTermSample {
-        cv_only: true,
+        in_cv_zone: true,
         ui_soc: 99,
         discharging: false,
         vbat: CellMv(4550),
@@ -7741,68 +7710,64 @@ fn test_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     let p0 = sv_pacer.commit(PacerInput {
         raw_ma: 600,
         hard_cap_ma: Some(3000),
-        cv_only: true,
-        urgent_cut: false,
+        in_cv_zone: true, urgent_cut: false,
         now_ms: 1000,
     });
     assert_eq!(p0.committed_ma, 600);
     let p1 = sv_pacer.commit(PacerInput {
         raw_ma: 598,
         hard_cap_ma: Some(3000),
-        cv_only: true,
-        urgent_cut: false,
+        in_cv_zone: true, urgent_cut: false,
         now_ms: 1500,
     });
     assert_eq!(p1.committed_ma, 600, "tick 1 near 600mA cliff must hold 600mA");
     let p2 = sv_pacer.commit(PacerInput {
         raw_ma: 595,
         hard_cap_ma: Some(3000),
-        cv_only: true,
-        urgent_cut: false,
+        in_cv_zone: true, urgent_cut: false,
         now_ms: 2000,
     });
     assert_eq!(p2.committed_ma, 600, "tick 2 near 600mA cliff still holds 600mA");
     let p3 = sv_pacer.commit(PacerInput {
         raw_ma: 595,
         hard_cap_ma: Some(3000),
-        cv_only: true,
-        urgent_cut: false,
+        in_cv_zone: true, urgent_cut: false,
         now_ms: 2500,
     });
     assert_eq!(p3.committed_ma, 500, "3rd consecutive sub-600mA tick drops cleanly to 500mA");
 
     // Cap violation or urgent_cut bypasses cliff hysteresis immediately
     let mut sv_urgent = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
-    let _ = sv_urgent.commit(PacerInput { raw_ma: 600, hard_cap_ma: Some(3000), cv_only: true, urgent_cut: false, now_ms: 1000 });
-    let pu = sv_urgent.commit(PacerInput { raw_ma: 595, hard_cap_ma: Some(580), cv_only: true, urgent_cut: false, now_ms: 1500 });
+    let _ = sv_urgent.commit(PacerInput { raw_ma: 600, hard_cap_ma: Some(3000), in_cv_zone: true, urgent_cut: false, now_ms: 1000 });
+    let pu = sv_urgent.commit(PacerInput { raw_ma: 595, hard_cap_ma: Some(580), in_cv_zone: true, urgent_cut: false, now_ms: 1500 });
     assert_eq!(pu.committed_ma, 500, "cliff hold must never exceed hard_cap_ma");
 
     // 4. ThirdPps 500 ms upward dwell (aligned to 500ms oplus_pps_monitor_work) + immediate downward cut bypass
     let mut pps_pacer = ActuatorPacer::new(ActuatorProfile::ThirdPps);
-    assert_eq!(pps_pacer.commit(PacerInput { raw_ma: 2000, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 2000);
+    assert_eq!(pps_pacer.commit(PacerInput { raw_ma: 2000, hard_cap_ma: Some(5000), in_cv_zone: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 2000);
     // +200ms upward move held for 500ms monitor_work dwell
-    let pps_hold = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1200 });
+    let pps_hold = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), in_cv_zone: false, urgent_cut: false, now_ms: 1200 });
     assert_eq!((pps_hold.committed_ma, pps_hold.changed, pps_hold.dwell_held), (2000, false, true));
     // +500ms upward move commits
-    let pps_up = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1500 });
+    let pps_up = pps_pacer.commit(PacerInput { raw_ma: 2500, hard_cap_ma: Some(5000), in_cv_zone: false, urgent_cut: false, now_ms: 1500 });
     assert_eq!((pps_up.committed_ma, pps_up.changed, pps_up.dwell_held), (2500, true, false));
     // +200ms downward cut commits immediately
-    let pps_dn = pps_pacer.commit(PacerInput { raw_ma: 2200, hard_cap_ma: Some(5000), cv_only: false, urgent_cut: false, now_ms: 1700 });
+    let pps_dn = pps_pacer.commit(PacerInput { raw_ma: 2200, hard_cap_ma: Some(5000), in_cv_zone: false, urgent_cut: false, now_ms: 1700 });
     assert_eq!((pps_dn.committed_ma, pps_dn.changed, pps_dn.dwell_held), (2200, true, false));
 
     // 5. CoprocSvooc 2000ms initial / 6000ms steady upward AP slot pacing + immediate downward bypass
     let mut coproc_pacer = ActuatorPacer::new(ActuatorProfile::for_coproc_svooc(Some(2), CellSeries::S2));
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 5200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 5000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 5200, hard_cap_ma: Some(9100), in_cv_zone: false, urgent_cut: false, now_ms: 1000 }).committed_ma, 5000);
     // +1000ms upward held (first slot 2000ms)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 2000 }).committed_ma, 5000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), in_cv_zone: false, urgent_cut: false, now_ms: 2000 }).committed_ma, 5000);
     // +2000ms upward commits to exact table entry 6000
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 3000 }).committed_ma, 6000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 6200, hard_cap_ma: Some(9100), in_cv_zone: false, urgent_cut: false, now_ms: 3000 }).committed_ma, 6000);
     // +4000ms steady upward held (steady slot 6000ms)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 7000 }).committed_ma, 6000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), in_cv_zone: false, urgent_cut: false, now_ms: 7000 }).committed_ma, 6000);
     // +6000ms steady upward commits 7400 -> 7000 (skips 7300!)
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), cv_only: false, urgent_cut: false, now_ms: 9000 }).committed_ma, 7000);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 7400, hard_cap_ma: Some(9100), in_cv_zone: false, urgent_cut: false, now_ms: 9000 }).committed_ma, 7000);
     // +500ms downward thermal cut commits immediately
-    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 4600, hard_cap_ma: Some(4600), cv_only: false, urgent_cut: true, now_ms: 9500 }).committed_ma, 4500);
+    assert_eq!(coproc_pacer.commit(PacerInput { raw_ma: 4600, hard_cap_ma: Some(4600), in_cv_zone: false, urgent_cut: true, now_ms: 9500 }).committed_ma, 4500);
 
     // 6. DT-driven CP_HEADROOM on 10.5V VBUS OVP DTBO (e.g. PKB110[07] / PLF110[03] -> 9280/9350 mV)
     let mut pol_105 = test_fixture_policy("PKB110", "6.6-android15-8-4k").unwrap();
@@ -8369,8 +8334,7 @@ fn test_pacer_hard_cap_some_zero_strictly_stops_all_profiles() {
         let first = pacer.commit(PacerInput {
             raw_ma: 3000,
             hard_cap_ma: Some(5000),
-            cv_only: false,
-            urgent_cut: false,
+            in_cv_zone: false, urgent_cut: false,
             now_ms: 1_000,
         });
         assert!(first.committed_ma >= 1000, "{:?} initial write failed", profile);
@@ -8378,8 +8342,7 @@ fn test_pacer_hard_cap_some_zero_strictly_stops_all_profiles() {
         let stop = pacer.commit(PacerInput {
             raw_ma: 3000,
             hard_cap_ma: Some(0),
-            cv_only: true,
-            urgent_cut: false,
+            in_cv_zone: true, urgent_cut: false,
             now_ms: 1_500,
         });
         assert_eq!(
@@ -8522,7 +8485,7 @@ fn test_commit_cut_decision_low_eff_cap_ufcs_pps_vs_svooc_floor() {
         warm_stat: None,
         svooc_stat: None,
     });
-    let mk_sv = |now_ms: u64, vbat: i64, temp: i64, ks: crate::control::thresholds::KernelSafetyParseResult| TickObs {
+    let mk_sv = |now_ms: u64, vbat: i64, temp: i64, ks: crate::control::KernelSafetyParseResult| TickObs {
         now_ms,
         usb_online: Some(true),
         adapter_power: 55_000,

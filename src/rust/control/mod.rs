@@ -3,21 +3,21 @@
 // and reconciles `DesiredHw` idempotently against Oplus votables, kernel hooks & state files.
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
-pub mod arbiter;
-pub mod contract;
-pub mod engine;
+mod arbiter;
+mod contract;
+mod engine;
 mod io;
-pub mod pacer;
-pub mod pid;
-pub mod proto;
 #[cfg(test)]
-pub(crate) mod oem_plant;
+mod oem_plant;
+mod pacer;
+mod pid;
+mod proto;
 #[cfg(test)]
 mod replay;
 #[cfg(test)]
 mod sim;
-pub mod thermal;
-pub mod thresholds;
+mod thermal;
+mod thresholds;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -37,75 +37,88 @@ use crate::sys::{
     set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
     sync_plc_force_buck, sync_protocol_disables, vset, write_atomic, BatteryLog, SysEnv,
 };
-use crate::units::BusMa;
 
+// ---- Production crate-internal facade (minimal surface for main / service / device / webui) ----
+pub(crate) use engine::{SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_ON_01C};
+pub(crate) use io::{read_effective_temp_bounds, read_svooc_stat};
+pub(crate) use proto::FastProto;
+pub(crate) use thresholds::{
+    effective_temp_bounds_with_svooc, parse_pps_unlock_stat, parse_svooc_stat, parse_warm_stat,
+    pps_55w_unlock_active, LadderMode, SvoocStat,
+};
+
+// ---- Internal to control/mod.rs (promoted to `pub(crate)` under `#[cfg(test)]` where tests need them) ----
+use contract::{DesiredHooks, DesiredHw, HealthSample};
+use io::{read_tfg_stat, read_warm_stat};
+use proto::{FastProto as ActiveProto, TimerResetStrategy as TrStrategy};
+
+#[cfg(not(test))]
+use contract::{ControlOut, CsvRowData, StartupObs, TickEvent, TickObs, TickOutput};
+#[cfg(not(test))]
+use engine::ControlEngine;
+#[cfg(not(test))]
+use io::{file_meta_sig, read_proto_status_votes};
+#[cfg(not(test))]
+use proto::CurrentActuator;
+#[cfg(not(test))]
+use thresholds::{
+    timer_reset_poll_should_break, SvoocSoftExitTracker, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+};
+
+// ---- Test-only re-exports for `src/rust/tests/` ----
 #[cfg(test)]
-pub use arbiter::{ArbiterReq, MinArbiter, MinVotes, OvervoltCutReq, VoteSource};
-pub use contract::{
-    ControlOut, CsvRowData, DesiredHooks, DesiredHw, HealthSample, StartupObs, TickEvent, TickObs,
-    TickOutput,
+pub(crate) use arbiter::{ArbiterReq, MinArbiter, MinVotes, OvervoltCutReq, VoteSource};
+#[cfg(test)]
+pub(crate) use contract::{
+    ControlOut, CsvRowData, StartupObs, StockCsvSample, StockCsvTracker, TickEvent, TickObs,
+    TickOutput, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA, STOCK_CSV_QUIET_STOP_MS,
+    STOCK_CSV_RESUME_IBAT_MA,
 };
 #[cfg(test)]
-pub use contract::{
-    StockCsvSample, StockCsvTracker, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
-    STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
-};
-pub use engine::{ControlEngine, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_ON_01C};
-#[cfg(test)]
-pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, ADSP_VOOC_RATCHET_SOC,
-    FAILSAFE_MAX_TRIPS, QCOM_PPS_MOS_WD_GUARD_MS, SHELL_GATE_OFF_01C, SHELL_GATE_SVOOC_OFF_01C,
+pub(crate) use engine::{
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, ControlEngine, HoldState,
+    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, QCOM_PPS_MOS_WD_GUARD_MS, SHELL_GATE_OFF_01C,
+    SHELL_GATE_SVOOC_OFF_01C,
 };
 #[cfg(test)]
-pub use pacer::{
+pub(crate) use io::{file_meta_sig, read_kernel_safety, read_proto_status_votes};
+#[cfg(test)]
+pub(crate) use pacer::{
     quantize_vooc_curr_ceiling_safe, ActuatorPacer, ActuatorProfile, PacerInput,
     VOOC_TYPE2_CURR_TABLE, VOOC_TYPE3_CURR_TABLE,
 };
 #[cfg(test)]
-pub use pid::{
+pub(crate) use pid::{
     cp_vbus_headroom_bounds, CvInput, DynamicsObs, GaugeTracker, HwTripDetector, HwTripObs,
     VoltageCvVoter, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA, HIGH_R_MIN_CELL_IBAT_MA,
     LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, POST_CUT_CALM_MS, POST_DROP_CALM_MS, WIDE_R_MIN_DI_MA,
     WIDE_R_MOHM_THRESH,
 };
-pub use proto::{CurrentActuator, FastProto};
 #[cfg(test)]
-pub use proto::{
-    is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FailsafeCutReq, PpsFloorObs,
-    PpsVbusFloorGuard, TimerResetStrategy, PPS_FLOOR_RELIEF_OFFSET_CELL_MA,
+pub(crate) use proto::{
+    is_cp_vbus_in_11v_band, pps_floor_stall_min_target, CurrentActuator, FailsafeCutReq,
+    PpsFloorObs, PpsVbusFloorGuard, TimerResetStrategy, PPS_FLOOR_RELIEF_OFFSET_CELL_MA,
     PPS_KERNEL_DEADBAND_CELL_MA, PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV,
     PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
 };
-use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]
-pub use thermal::{
+pub(crate) use thermal::{
     thermal_anti_windup_margin, update_cool_mode, TfgGuardState, ThermalInput, ThermalState,
     COOL_ENTER_01C, COOL_EXIT_01C, TFG_HARD_FLOOR_01C,
 };
 #[cfg(test)]
-pub(crate) use io::read_kernel_safety;
-pub(crate) use io::{
-    file_meta_sig, read_effective_temp_bounds, read_proto_status_votes, read_svooc_stat,
-    read_tfg_stat, read_warm_stat,
-};
-pub use thresholds::{
-    effective_temp_bounds_with_svooc, parse_pps_unlock_stat, parse_svooc_stat, parse_warm_stat,
-    pps_55w_unlock_active, timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
-    SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
-};
-#[cfg(test)]
-pub use thresholds::{
+pub(crate) use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
     desired_ladder_mode, effective_temp_bounds, effective_temp_bounds_for_proto,
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_tfg_stat, should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req,
-    EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
-    PpsUnlockStat, SustainedPeakTracker, TrThrottleObs, TrThrottleTracker,
-    PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
+    timer_reset_poll_should_break, EffThresholds, FullTermOutcome, FullTermSample,
+    FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, KernelSafetyVote,
+    PpsUnlockStat, SustainedPeakTracker, SvoocSoftExitTracker, TfgStat, TrThrottleObs,
+    TrThrottleTracker, TrVerify, TrVerifyOutcome, PPS_SAFE_CLAMP_NO_LADDER_MV,
+    SUSTAINED_PEAK_WINDOW_MS, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS, TR_DIP_RECOVERY_GRACE_MS,
     TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
-
-use proto::FastProto as ActiveProto;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1025,7 +1038,7 @@ impl Controller {
         };
         let body = format!(
             "PHASE={}\nENGAGED={}\nCV_ONLY={}\nTARGET_MA={}\nCEILING_MA={}\nTHERMAL_PRED={}\nTIMER_COUNT={}\nDROP_COUNT={}\nPROTO_REPLUG_MASK={}\nCSV_FILE={}\n",
-            st.phase, u8::from(st.engaged), u8::from(st.cv_only), st.target_ma,
+            st.phase, u8::from(st.engaged), u8::from(st.in_cv_zone), st.target_ma,
             st.ceiling_ma, st.thermal_pred, st.timer_count, st.drop_count, st.proto_replug_mask, csv_base
         );
         let path = self.env.state_file();
@@ -1298,23 +1311,16 @@ impl Controller {
             let _ = clear_vot_pair(&self.env, node);
         }
         self.rec.last_hw_ma = -1;
-        if let Some(a) = self.engine.active_mut() {
-            a.last_written = BusMa(-1);
-        }
+        self.engine.mark_tr_hw_cleared();
 
         // Temporarily isolate competing SVOOC during MMI pulse.
         self.isolate_competing_proto_for_tr(tr_proto);
 
         if !vset(&self.env, &self.env.mmi_file, "0") {
             log_line("TIMER_RESET write0 failed");
-            let t = now_ms();
-            if let Some(a) = self.engine.active_mut() {
-                a.last_timer_reset_ms = t;
-                a.cv.last_ms = t;
-            }
+            self.engine.abort_tr_io(now_ms());
             let _ = mmi_restore(&self.env);
             self.restore_temp_proto_disable();
-            self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
             return false;
         }
 
@@ -1485,22 +1491,15 @@ impl Controller {
         let _ = cv_set(&self.env, "svooc_full_hook", "0");
         self.rec.svooc_full_on = false;
         self.rec.last_hw_ma = -1;
-        if let Some(a) = self.engine.active_mut() {
-            a.last_written = BusMa(-1);
-        }
+        self.engine.mark_tr_hw_cleared();
         self.isolate_competing_proto_for_tr(tr_proto);
 
         // Stage 2: closed-loop soft exit via `VOOC_DISABLE=1`.
         // Transient lock/write failure mirrors UFCS `write0 failed`: do NOT latch session or bump count.
         if !self.temp_isolate_disable_node(tr_proto.disable_node()) {
             log_line("TIMER_RESET SVOOC VOOC_DISABLE=1 failed (transient) -> keep Active");
-            let t = now_ms();
-            if let Some(a) = self.engine.active_mut() {
-                a.last_timer_reset_ms = t;
-                a.cv.last_ms = t;
-            }
+            self.engine.abort_tr_io(now_ms());
             self.restore_temp_proto_disable();
-            self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
             return false;
         }
 
@@ -1730,26 +1729,44 @@ impl Controller {
         }
         0
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn disarm_cleanup_for_test(&mut self) {
-        self.cleanup_done = true;
+/// Production RAII guard ensuring `Controller::cleanup()` executes on normal exit or panic unwind.
+pub(crate) struct ControllerGuard(Controller);
+
+impl ControllerGuard {
+    pub(crate) fn new(env: SysEnv) -> Self {
+        Self(Controller::new(env))
     }
 }
 
-impl Drop for Controller {
+impl std::ops::Deref for ControllerGuard {
+    type Target = Controller;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ControllerGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ControllerGuard {
     fn drop(&mut self) {
-        self.cleanup();
+        self.0.cleanup();
     }
 }
 
-pub fn run_controller(env: SysEnv) -> i32 {
+pub(crate) fn run_controller(env: SysEnv) -> i32 {
     install_signal_handlers();
     let md = env.mod_dir.to_string_lossy().into_owned();
     let Some(_lock) = InstanceLock::acquire(env.cvchg_lock_dir(), &md) else {
         return 42;
     };
-    let mut ctl = Controller::new(env);
+    let mut ctl = ControllerGuard::new(env);
     let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctl.run_loop())) {
         Ok(code) => code,
         Err(payload) => {
@@ -1762,6 +1779,6 @@ pub fn run_controller(env: SysEnv) -> i32 {
             1
         }
     };
-    ctl.cleanup();
+    drop(ctl);
     rc
 }

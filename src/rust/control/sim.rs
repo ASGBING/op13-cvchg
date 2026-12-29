@@ -12,9 +12,8 @@ use std::collections::VecDeque;
 
 use crate::config::Config;
 use crate::control::arbiter::VoteSource;
-use crate::control::engine::{
-    ControlEngine, ControlOut, StartupObs, TickEvent, TickObs, FAILSAFE_MAX_TRIPS,
-};
+use crate::control::contract::{ControlOut, StartupObs, TickEvent, TickObs};
+use crate::control::engine::{ControlEngine, FAILSAFE_MAX_TRIPS};
 use crate::control::oem_plant::{
     oem_ap_voocphy_truncate_100ma, oem_ufcs_pr0_volt_step_mv, oem_ufcs_wire_quantize,
     oem_vooc_curr_ceiling_quantize, CoprocFault, OemCoprocAndBtbModel, OemPpsKernelModel,
@@ -61,11 +60,11 @@ fn ocv_curve_mv(soc_pct: f64, ocv_offset_mv: f64) -> f64 {
 /// ohmic `r0` + fast charge-transfer (`r1`, `tau1_s`) + slow solid-phase diffusion (`r2`, `tau2_s`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rc2Params {
-    pub r0_mohm: f64,
-    pub r1_mohm: f64,
-    pub tau1_s: f64,
-    pub r2_mohm: f64,
-    pub tau2_s: f64,
+    pub(super) r0_mohm: f64,
+    pub(super) r1_mohm: f64,
+    pub(super) tau1_s: f64,
+    pub(super) r2_mohm: f64,
+    pub(super) tau2_s: f64,
 }
 
 impl Rc2Params {
@@ -91,8 +90,8 @@ impl Rc2Params {
 /// Exact exponential-integrator state for a 2RC impedance network (unconditionally stable for any `dt_s`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Rc2State {
-    pub v1_mv: f64,
-    pub v2_mv: f64,
+    pub(super) v1_mv: f64,
+    pub(super) v2_mv: f64,
 }
 
 impl Rc2State {

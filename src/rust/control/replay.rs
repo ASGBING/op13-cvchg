@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::control::engine::{ControlEngine, ControlOut, StartupObs, TickEvent, TickObs};
+use crate::control::contract::{ControlOut, StartupObs, TickEvent, TickObs};
+use crate::control::engine::ControlEngine;
 use crate::control::sim::{policy_and_config_for_model, Rc2Params, Rc2State};
 use crate::control::thresholds::SvoocStat;
 use crate::device::test_fixture_policy;

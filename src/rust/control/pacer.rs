@@ -19,25 +19,25 @@ use crate::units::CellSeries;
 /// Binary-verified `svooc_2_0_curr_table` (`oplus,vooc_curr_table_type = <2>`, 2S ADSP/SOCCP).
 /// Disassembly of `PLK110 0x18b230..0x18b338` and `PJD110 0x44c44..0x44d4c` confirms `7300` is absent
 /// (`7001..7500` rounds UP to `7500`).
-pub const VOOC_TYPE2_CURR_TABLE: &[i64] = &[
+pub(crate) const VOOC_TYPE2_CURR_TABLE: &[i64] = &[
     1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6300, 6500, 7000, 7500, 8000,
     8500, 9000, 9500, 10000, 10500, 11000, 11500, 12000, 12500,
 ];
 
 /// Binary-verified `cp_curr_table / 2` (`oplus,vooc_curr_table_type = <3>`, 1S).
 /// Disassembly of `PLK110 0x18b0d8..0x18b1dc`.
-pub const VOOC_TYPE3_CURR_TABLE: &[i64] = &[
+pub(crate) const VOOC_TYPE3_CURR_TABLE: &[i64] = &[
     1000, 1200, 1500, 1700, 2000, 2200, 2500, 2700, 3000, 3200, 3500, 3700, 4000, 4500, 5000,
     5500, 6000, 6300, 6500, 7000, 7500, 8000, 8500, 9000, 9500, 10000,
 ];
 
 /// Non-ADSP SVOOC 100 mA truncation cliff hysteresis margin (mA) and max consecutive hold ticks.
-pub const SVOOC_CLIFF_MARGIN_MA: i64 = 25;
-pub const SVOOC_CLIFF_MAX_HOLD_TICKS: u8 = 2;
+const SVOOC_CLIFF_MARGIN_MA: i64 = 25;
+const SVOOC_CLIFF_MAX_HOLD_TICKS: u8 = 2;
 
 /// Select the binary-verified `VOOC_CURR` threshold table from runtime DT `oplus,vooc_curr_table_type`
 /// with topology fallback (`1S -> type 3`, `2S -> type 2`). Zero model-name hardcoding.
-pub const fn vooc_curr_table_for(table_type: Option<u32>, series: CellSeries) -> &'static [i64] {
+const fn vooc_curr_table_for(table_type: Option<u32>, series: CellSeries) -> &'static [i64] {
     match table_type {
         Some(2) => VOOC_TYPE2_CURR_TABLE,
         Some(3) => VOOC_TYPE3_CURR_TABLE,
@@ -52,7 +52,7 @@ pub const fn vooc_curr_table_for(table_type: Option<u32>, series: CellSeries) ->
 /// snaps DOWN to the largest exact table entry `<= min(desired_ma, cap_ma)` so kernel
 /// `oplus_vooc_curr_vote_callback` (`w19 < entry + 1`) NEVER rounds UP above the intended limit.
 /// `cap_ma = None` means unbounded; `cap_ma = Some(0)` means hard-stop `0 mA`.
-pub fn quantize_vooc_curr_ceiling_safe(
+pub(crate) fn quantize_vooc_curr_ceiling_safe(
     desired_ma: i64,
     cap_ma: Option<i64>,
     table_type: Option<u32>,
@@ -86,7 +86,7 @@ pub fn quantize_vooc_curr_ceiling_safe(
 
 /// Runtime-probed actuator quantization & pacing profile (zero model-name branching).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActuatorProfile {
+pub(crate) enum ActuatorProfile {
     /// UFCS PR=0 (`UFCS_CURR` raw mA, 50 mA step, 200 ms upward cadence).
     UfcsLegacy,
     /// UFCS PR=1 (`ufcs_pr_set_pdo` >= 500 mA floor, 10 mA wire unit, 200 ms upward cadence).
@@ -104,7 +104,7 @@ pub enum ActuatorProfile {
 }
 
 impl ActuatorProfile {
-    pub const fn for_active(proto: FastProto, has_ufcs_pr: bool) -> Self {
+    pub(crate) const fn for_active(proto: FastProto, has_ufcs_pr: bool) -> Self {
         match proto {
             FastProto::Ufcs if has_ufcs_pr => Self::UfcsPr,
             FastProto::Ufcs => Self::UfcsLegacy,
@@ -113,12 +113,12 @@ impl ActuatorProfile {
         }
     }
 
-    pub const fn for_coproc_svooc(table_type: Option<u32>, series: CellSeries) -> Self {
+    pub(crate) const fn for_coproc_svooc(table_type: Option<u32>, series: CellSeries) -> Self {
         Self::CoprocSvooc { table_type, series }
     }
 
     /// Fine quantum step size (mA) at typical CV operating points (used for quantization-aware deadband).
-    pub const fn step_ma(self) -> i64 {
+    pub(crate) const fn step_ma(self) -> i64 {
         match self {
             Self::UfcsLegacy | Self::ThirdPps => 50,
             Self::UfcsPr => 10,
@@ -129,7 +129,7 @@ impl ActuatorProfile {
 
     /// Minimum upward write dwell (ms) between consecutive upward target changes.
     /// Downward cuts, safety limits, and initial writes bypass this dwell immediately.
-    pub const fn upward_dwell_ms(self, writes_done: u32) -> u64 {
+    pub(crate) const fn upward_dwell_ms(self, writes_done: u32) -> u64 {
         match self {
             Self::UfcsLegacy | Self::UfcsPr => 200,
             Self::ThirdPps => 500,
@@ -146,7 +146,7 @@ impl ActuatorProfile {
 
     /// Quantize a raw bus-current request into a hardware-exact command `<= hard_cap_ma`.
     /// `hard_cap_ma = None` means unbounded; `Some(0)` strictly enforces hard-stop `0 mA`.
-    pub fn quantize(self, raw_ma: i64, cv_only: bool, hard_cap_ma: Option<i64>) -> i64 {
+    pub(crate) fn quantize(self, raw_ma: i64, in_cv_zone: bool, hard_cap_ma: Option<i64>) -> i64 {
         let cap_opt = hard_cap_ma.map(|c| c.max(0));
         let mut ma = raw_ma.max(0);
         if let Some(cap) = cap_opt {
@@ -161,7 +161,7 @@ impl ActuatorProfile {
             Self::ThirdPps => ma,
             Self::UfcsLegacy | Self::NonAdspSvooc => {
                 let step = self.step_ma();
-                let mut min_u = if cv_only { 300 } else { 500 };
+                let mut min_u = if in_cv_zone { 300 } else { 500 };
                 if let Some(cap) = cap_opt {
                     if min_u > cap {
                         min_u = (cap / step) * step;
@@ -192,30 +192,30 @@ impl ActuatorProfile {
 
 /// Typed per-tick input for `ActuatorPacer::commit`.
 #[derive(Clone, Copy, Debug)]
-pub struct PacerInput {
-    pub raw_ma: i64,
+pub(crate) struct PacerInput {
+    pub(crate) raw_ma: i64,
     /// Hard safety/thermal/protocol ceiling (`None` = unbounded, `Some(0)` = hard-stop `0 mA`).
     /// Boundary hysteresis NEVER exceeds this.
-    pub hard_cap_ma: Option<i64>,
-    pub cv_only: bool,
+    pub(crate) hard_cap_ma: Option<i64>,
+    pub(crate) in_cv_zone: bool,
     /// True on emergency/overvolt/CP/safety cuts or forced writes: bypasses both cliff hysteresis and dwell.
-    pub urgent_cut: bool,
-    pub now_ms: u64,
+    pub(crate) urgent_cut: bool,
+    pub(crate) now_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PacerDecision {
-    pub committed_ma: i64,
-    pub changed: bool,
+pub(crate) struct PacerDecision {
+    pub(crate) committed_ma: i64,
+    pub(crate) changed: bool,
     /// True when a quantized upward step (`q > prev`) was held solely by the protocol upward dwell
     /// window; callers should keep internal `target` aligned to `committed_ma` so steps cannot
     /// wind up across held ticks and burst when the dwell expires.
-    pub dwell_held: bool,
+    pub(crate) dwell_held: bool,
 }
 
 /// Pure stateful per-session actuator quantizer & write pacer (owned by `ActiveSession` / `AdspAssistSession`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActuatorPacer {
+pub(crate) struct ActuatorPacer {
     profile: ActuatorProfile,
     committed_ma: Option<i64>,
     last_write_ms: Option<u64>,
@@ -224,7 +224,7 @@ pub struct ActuatorPacer {
 }
 
 impl ActuatorPacer {
-    pub const fn new(profile: ActuatorProfile) -> Self {
+    pub(crate) const fn new(profile: ActuatorProfile) -> Self {
         Self {
             profile,
             committed_ma: None,
@@ -234,25 +234,25 @@ impl ActuatorPacer {
         }
     }
 
-    pub const fn committed_ma(&self) -> Option<i64> {
+    pub(crate) const fn committed_ma(&self) -> Option<i64> {
         self.committed_ma
     }
 
-    pub const fn profile(&self) -> ActuatorProfile {
+    pub(crate) const fn profile(&self) -> ActuatorProfile {
         self.profile
     }
 
     /// Clear pacing dwell & cliff state (e.g. immediately after `TIMER_RESET`) so next target writes at once.
-    pub fn reset_timing(&mut self) {
+    pub(crate) fn reset_timing(&mut self) {
         self.last_write_ms = None;
         self.cliff_hold_ticks = 0;
     }
 
     /// Quantize and pace `inp.raw_ma`, updating internal committed command state.
-    pub fn commit(&mut self, inp: PacerInput) -> PacerDecision {
+    pub(crate) fn commit(&mut self, inp: PacerInput) -> PacerDecision {
         let mut q = self
             .profile
-            .quantize(inp.raw_ma, inp.cv_only, inp.hard_cap_ma);
+            .quantize(inp.raw_ma, inp.in_cv_zone, inp.hard_cap_ma);
 
         // 1. Cap-bounded boundary cliff hysteresis for Non-ADSP 100 mA SVOOC (`598 -> 500 mA` fix).
         //    Never fires on urgent cuts and never allows committed_ma > hard_cap_ma.

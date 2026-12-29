@@ -122,19 +122,19 @@ pub(crate) enum PpsKernelEvent {
 /// `oplus_third_pps_target_voltage_check` dual-branch state machine.
 #[derive(Clone, Debug)]
 pub(crate) struct OemPpsKernelModel {
-    pub branch: PpsBranch,
-    pub series: CellSeries,
-    pub req_vol_over_mv: i64,
-    pub prev_curr_ma: i64,
-    pub target_curr_ma: i64,
-    pub req_vbus_mv: i64,
-    pub bf9_tol_expanded: bool,
-    pub vbus_min_old_cnt: u8,
-    pub over_500_cnt: u8,
-    pub abnor_cnt: u8,
-    pub abnor_recover_cnt: u8,
-    pub ibat_abnor_active: bool,
-    pub exited_unrecoverable: bool,
+    pub(super) branch: PpsBranch,
+    pub(super) series: CellSeries,
+    pub(super) req_vol_over_mv: i64,
+    pub(super) prev_curr_ma: i64,
+    pub(super) target_curr_ma: i64,
+    pub(super) req_vbus_mv: i64,
+    pub(super) bf9_tol_expanded: bool,
+    pub(super) vbus_min_old_cnt: u8,
+    pub(super) over_500_cnt: u8,
+    pub(super) abnor_cnt: u8,
+    pub(super) abnor_recover_cnt: u8,
+    pub(super) ibat_abnor_active: bool,
+    pub(super) exited_unrecoverable: bool,
 }
 
 impl OemPpsKernelModel {
@@ -274,19 +274,19 @@ pub(crate) enum CoprocFault {
 /// (6th tick), `6000 ms` AP slot, ceiling `VOOC_CURR`, `8`-tick AP BTB, and flag-only `>79°C` QCOM BTB.
 #[derive(Clone, Debug)]
 pub(crate) struct OemCoprocAndBtbModel {
-    pub is_soccp: bool,
-    pub table_type: u32,
-    pub sw_ov2_mv: i64,
-    pub ap_voted_ma: i64,
-    pub active_expect_ma: i64,
-    pub last_ap_poll_ms: u64,
-    pub ocp2_rem: u8,
-    pub ocp3_hits: u8,
-    pub ov2_hits: u8,
-    pub soc_ratchet_ma: Option<i64>,
-    pub ap_btb_hits: u8,
-    pub coproc_btb_flag: bool,
-    pub mos_zero_since_ms: Option<u64>,
+    pub(super) is_soccp: bool,
+    pub(super) table_type: u32,
+    pub(super) sw_ov2_mv: i64,
+    pub(super) ap_voted_ma: i64,
+    pub(super) active_expect_ma: i64,
+    pub(super) last_ap_poll_ms: u64,
+    pub(super) ocp2_rem: u8,
+    pub(super) ocp3_hits: u8,
+    pub(super) ov2_hits: u8,
+    pub(super) soc_ratchet_ma: Option<i64>,
+    pub(super) ap_btb_hits: u8,
+    pub(super) coproc_btb_flag: bool,
+    pub(super) mos_zero_since_ms: Option<u64>,
 }
 
 impl OemCoprocAndBtbModel {

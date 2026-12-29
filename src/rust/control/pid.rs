@@ -17,80 +17,80 @@ use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds};
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
 
 const INTEGRAL_CLAMP_MVS: i64 = 120;
-pub const LOW_TEMP_HOLD_01C: i64 = 150;
-pub const LOW_TEMP_RESUME_01C: i64 = 170;
+pub(crate) const LOW_TEMP_HOLD_01C: i64 = 150;
+pub(crate) const LOW_TEMP_RESUME_01C: i64 = 170;
 
-pub const HIGH_R_MOHM_THRESH: i64 = 100;
-pub const HIGH_R_CLEAR_MOHM: i64 = 80;
-pub const HIGH_R_MIN_DI_MA: i64 = 500;
-pub const HIGH_R_MIN_CELL_IBAT_MA: i64 = 200;
-pub const HIGH_R_MIN_VBAT_MV: i64 = 4200;
-pub const HIGH_R_MAX_DT_MS: u64 = 2500;
-pub const HIGH_R_HIT_WINDOW_MS: u64 = 15_000;
-pub const HIGH_R_CONSEC_HITS: u8 = 2;
-pub const HIGH_R_COARSE_CAP_MA: i64 = 150;
+const HIGH_R_MOHM_THRESH: i64 = 100;
+pub(crate) const HIGH_R_CLEAR_MOHM: i64 = 80;
+const HIGH_R_MIN_DI_MA: i64 = 500;
+pub(crate) const HIGH_R_MIN_CELL_IBAT_MA: i64 = 200;
+const HIGH_R_MIN_VBAT_MV: i64 = 4200;
+const HIGH_R_MAX_DT_MS: u64 = 2500;
+const HIGH_R_HIT_WINDOW_MS: u64 = 15_000;
+const HIGH_R_CONSEC_HITS: u8 = 2;
+pub(crate) const HIGH_R_COARSE_CAP_MA: i64 = 150;
 
-pub const WIDE_R_MIN_ANCHOR_IBAT_MA: i64 = 300;
-pub const WIDE_R_MIN_DI_MA: i64 = 1500;
-pub const WIDE_R_MIN_SPAN_MS: u64 = 2000;
-pub const WIDE_R_MAX_SPAN_MS: u64 = 15_000;
-pub const WIDE_R_MIN_VBAT_MV: i64 = 4250;
-pub const WIDE_R_MOHM_THRESH: i64 = 90;
+const WIDE_R_MIN_ANCHOR_IBAT_MA: i64 = 300;
+pub(crate) const WIDE_R_MIN_DI_MA: i64 = 1500;
+const WIDE_R_MIN_SPAN_MS: u64 = 2000;
+const WIDE_R_MAX_SPAN_MS: u64 = 15_000;
+const WIDE_R_MIN_VBAT_MV: i64 = 4250;
+pub(crate) const WIDE_R_MOHM_THRESH: i64 = 90;
 
 /// Time-bounded calm windows replacing permanent `IR_DROP_HOLD` and `freeze_raise`.
-pub const POST_DROP_CALM_MS: u64 = 4000;
-pub const POST_CUT_CALM_MS: u64 = 4500;
+pub(crate) const POST_DROP_CALM_MS: u64 = 4000;
+pub(crate) const POST_CUT_CALM_MS: u64 = 4500;
 
 /// Anti-shunt lead caps preventing load-shunt windup near warn/high-SOC.
-pub const COARSE_NEAR_WARN_MARGIN_MV: i64 = 120;
-pub const COARSE_HIGH_SOC_THRESH: i64 = 65;
-pub const MAX_LEAD_1S_MA: i64 = 350;
-pub const MAX_LEAD_2S_MA: i64 = 600;
+const COARSE_NEAR_WARN_MARGIN_MV: i64 = 120;
+const COARSE_HIGH_SOC_THRESH: i64 = 65;
+const MAX_LEAD_1S_MA: i64 = 350;
+const MAX_LEAD_2S_MA: i64 = 600;
 
 /// 11V-bus direct-charge CP VBUS headroom guardrails.
-pub const CP_VBUS_WARN_MV: i64 = 9780;
+const CP_VBUS_WARN_MV: i64 = 9780;
 #[cfg(test)]
-pub const CP_VBUS_SOFT_MAX_MV: i64 = 9850;
-pub const CP_VBUS_FAST_POLL_MARGIN_MV: i64 = 180;
-pub const CP_VBUS_RECOVER_HYST_MV: i64 = 120;
-pub const CP_VBUS_CUT_MIN_INTERVAL_MS: u64 = 1000;
-pub const CP_VBUS_CUT_PCT: i64 = 4;
+const CP_VBUS_SOFT_MAX_MV: i64 = 9850;
+pub(super) const CP_VBUS_FAST_POLL_MARGIN_MV: i64 = 180;
+const CP_VBUS_RECOVER_HYST_MV: i64 = 120;
+pub(super) const CP_VBUS_CUT_MIN_INTERVAL_MS: u64 = 1000;
+pub(super) const CP_VBUS_CUT_PCT: i64 = 4;
 
 /// Universal hardware-trip collapse detector thresholds (11V open-circuit rail spike -> collapse).
-pub const HW_TRIP_SPIKE_MIN_MV: i64 = 10_450;
-pub const HW_TRIP_SPIKE_MAX_MV: i64 = 12_500;
-pub const HW_TRIP_COLLAPSE_WINDOW_MS: u64 = 4500;
-pub const HW_TRIP_MIN_PRE_IBUS_MA: i64 = 1500;
-pub const HW_TRIP_DERATE_PCT: i64 = 85;
+const HW_TRIP_SPIKE_MIN_MV: i64 = 10_450;
+const HW_TRIP_SPIKE_MAX_MV: i64 = 12_500;
+const HW_TRIP_COLLAPSE_WINDOW_MS: u64 = 4500;
+const HW_TRIP_MIN_PRE_IBUS_MA: i64 = 1500;
+pub(super) const HW_TRIP_DERATE_PCT: i64 = 85;
 
 #[cfg(test)]
-pub const fn cp_vbus_headroom_bounds() -> (i64, i64) {
+pub(crate) const fn cp_vbus_headroom_bounds() -> (i64, i64) {
     (CP_VBUS_WARN_MV, CP_VBUS_SOFT_MAX_MV)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HwTripObs {
-    pub vbus_mv: i64,
-    pub vbat_mv: i64,
-    pub ibat_ibus: BusMa,
-    pub discharging: bool,
-    pub v_high_ok: bool,
-    pub saw_high_v: bool,
-    pub now_ms: u64,
+pub(crate) struct HwTripObs {
+    pub(crate) vbus_mv: i64,
+    pub(crate) vbat_mv: i64,
+    pub(crate) ibat_ibus: BusMa,
+    pub(crate) discharging: bool,
+    pub(crate) v_high_ok: bool,
+    pub(crate) saw_high_v: bool,
+    pub(crate) now_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HwTripEvent {
-    pub pre_ibus: BusMa,
-    pub pre_vbus_mv: i64,
-    pub spike_vbus_mv: i64,
+pub(crate) struct HwTripEvent {
+    pub(crate) pre_ibus: BusMa,
+    pub(crate) pre_vbus_mv: i64,
+    pub(crate) spike_vbus_mv: i64,
 }
 
 /// Protocol-agnostic hardware CP/adapter trip collapse detector.
 /// Captures the verified 11V open-circuit rail spike (`10.45..=12.50V`) followed within 4.5s
 /// by VBUS collapse or current/voltage crash during active high-load charging.
 #[derive(Clone, Debug, Default)]
-pub struct HwTripDetector {
+pub(crate) struct HwTripDetector {
     last_good_vbus_mv: i64,
     last_good_vbat_mv: i64,
     last_good_ibus_ma: i64,
@@ -103,15 +103,15 @@ pub struct HwTripDetector {
 }
 
 impl HwTripDetector {
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
-    pub const fn is_armed(&self) -> bool {
+    pub(crate) const fn is_armed(&self) -> bool {
         self.spike_ms > 0
     }
 
-    pub fn observe(&mut self, obs: HwTripObs) -> Option<HwTripEvent> {
+    pub(crate) fn observe(&mut self, obs: HwTripObs) -> Option<HwTripEvent> {
         if self.spike_ms > 0 {
             let elapsed = obs.now_ms.saturating_sub(self.spike_ms);
             if elapsed > HW_TRIP_COLLAPSE_WINDOW_MS {
@@ -168,27 +168,27 @@ impl HwTripDetector {
 
 /// Fuel-gauge freshness and single-tick IBUS delta tracker (sole freshness authority).
 #[derive(Clone, Debug, Default)]
-pub struct GaugeTracker {
-    pub last_vbat: i64,
-    pub last_ibat: i64,
-    pub prev_ibat: i64,
-    pub last_ibus: BusMa,
-    pub change_ms: u64,
-    pub dv_mv: i64,
-    pub di_ma: i64,
-    pub di_ibus: i64,
-    pub has_ibus_sample: bool,
-    pub dt_ms: u64,
-    pub fresh: bool,
-    pub seen_fresh: bool,
-    pub stale: bool,
-    pub slow_mode: bool,
-    pub rearm_ms: u64,
-    pub engage_ms: u64,
+pub(crate) struct GaugeTracker {
+    pub(crate) last_vbat: i64,
+    pub(crate) last_ibat: i64,
+    pub(crate) prev_ibat: i64,
+    pub(crate) last_ibus: BusMa,
+    pub(crate) change_ms: u64,
+    pub(crate) dv_mv: i64,
+    pub(crate) di_ma: i64,
+    pub(crate) di_ibus: i64,
+    pub(crate) has_ibus_sample: bool,
+    pub(crate) dt_ms: u64,
+    pub(crate) fresh: bool,
+    pub(crate) seen_fresh: bool,
+    pub(crate) stale: bool,
+    pub(crate) slow_mode: bool,
+    pub(crate) rearm_ms: u64,
+    pub(crate) engage_ms: u64,
 }
 
 impl GaugeTracker {
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self {
             last_ibat: -1,
             prev_ibat: -1,
@@ -197,7 +197,7 @@ impl GaugeTracker {
         };
     }
 
-    pub fn resync_baseline_sample(
+    pub(crate) fn resync_baseline_sample(
         &mut self,
         vbat: CellMv,
         ibat: CellMa,
@@ -219,7 +219,7 @@ impl GaugeTracker {
         self.stale = false;
     }
 
-    pub fn update_sample(
+    pub(crate) fn update_sample(
         &mut self,
         vbat: CellMv,
         ibat: CellMa,
@@ -262,7 +262,7 @@ impl GaugeTracker {
         }
     }
 
-    pub const fn effective_di_ibus(&self, series: CellSeries, v_high_ok: bool) -> i64 {
+    pub(crate) const fn effective_di_ibus(&self, series: CellSeries, v_high_ok: bool) -> i64 {
         if self.has_ibus_sample {
             self.di_ibus
         } else {
@@ -276,13 +276,13 @@ impl GaugeTracker {
 /// - Step-clamps outliers `±35 mΩ` before EWMA smoothing.
 /// - Clears `high_r_mode` bidirectionally after 3 consecutive warm samples `<= 80 mΩ` (unless pinned).
 #[derive(Clone, Debug, Default)]
-pub struct DcirMonitor {
-    pub high_r_mode: bool,
-    pub pinned_conservative: bool,
-    pub hits: u8,
-    pub last_hit_ms: u64,
-    pub last_r_mohm: i64,
-    pub r_est_mohm: i64,
+pub(crate) struct DcirMonitor {
+    pub(crate) high_r_mode: bool,
+    pub(crate) pinned_conservative: bool,
+    pub(crate) hits: u8,
+    pub(crate) last_hit_ms: u64,
+    pub(crate) last_r_mohm: i64,
+    pub(crate) r_est_mohm: i64,
     low_r_clear_hits: u8,
     last_impulse_obs_ms: u64,
     wide_anchor: (i64, i64, u64),
@@ -290,7 +290,7 @@ pub struct DcirMonitor {
 }
 
 impl DcirMonitor {
-    pub fn reset_windows(&mut self) {
+    pub(crate) fn reset_windows(&mut self) {
         self.last_hit_ms = 0;
         self.last_impulse_obs_ms = 0;
         self.wide_anchor = (0, 0, 0);
@@ -321,7 +321,7 @@ impl DcirMonitor {
         }
     }
 
-    pub const fn effective_r_mohm(&self, cool_mode: bool) -> i64 {
+    pub(crate) const fn effective_r_mohm(&self, cool_mode: bool) -> i64 {
         let floor = if self.pinned_conservative || cool_mode || self.high_r_mode {
             95
         } else {
@@ -336,7 +336,7 @@ impl DcirMonitor {
 
     /// Bus-referred effective resistance (`mV` single-cell change per `1000 mA` bus current).
     /// Accounts for 1S 2:1 CP doubling (`k_cp = 2` on 1S HV, `1` on 2S or 5V buck).
-    pub const fn r_bus_mohm(&self, series: CellSeries, v_high_ok: bool, cool_mode: bool) -> i64 {
+    pub(crate) const fn r_bus_mohm(&self, series: CellSeries, v_high_ok: bool, cool_mode: bool) -> i64 {
         let cp_mult = match (series, v_high_ok) {
             (CellSeries::S1, true) => 2,
             _ => 1,
@@ -344,7 +344,7 @@ impl DcirMonitor {
         self.effective_r_mohm(cool_mode) * cp_mult
     }
 
-    pub fn observe(&mut self, g: &GaugeTracker, vbat: CellMv, v_high_ok: bool, discharging: bool) {
+    pub(crate) fn observe(&mut self, g: &GaugeTracker, vbat: CellMv, v_high_ok: bool, discharging: bool) {
         if !g.fresh || discharging {
             return;
         }
@@ -418,55 +418,55 @@ impl DcirMonitor {
 
 /// Strongly typed per-tick observation for `VoltageCvVoter::observe_dynamics`.
 #[derive(Clone, Copy, Debug)]
-pub struct DynamicsObs<'a> {
-    pub eff: &'a EffThresholds,
-    pub gauge: &'a GaugeTracker,
-    pub series: CellSeries,
-    pub vbat: CellMv,
-    pub v_high_ok: bool,
-    pub discharging: bool,
-    pub led_on: bool,
-    pub now_ms: u64,
+pub(crate) struct DynamicsObs<'a> {
+    pub(crate) eff: &'a EffThresholds,
+    pub(crate) gauge: &'a GaugeTracker,
+    pub(crate) series: CellSeries,
+    pub(crate) vbat: CellMv,
+    pub(crate) v_high_ok: bool,
+    pub(crate) discharging: bool,
+    pub(crate) led_on: bool,
+    pub(crate) now_ms: u64,
 }
 
 /// Strongly typed per-tick input for `VoltageCvVoter::step`.
 #[derive(Clone, Copy, Debug)]
-pub struct CvInput<'a> {
-    pub cfg: &'a Config,
-    pub eff: &'a EffThresholds,
-    pub gauge: &'a GaugeTracker,
-    pub proto: FastProto,
-    pub has_ufcs_pr: bool,
-    pub pacer_step_ma: i64,
-    pub series: CellSeries,
-    pub vbat: CellMv,
-    pub vbus_mv: i64,
+pub(crate) struct CvInput<'a> {
+    pub(crate) cfg: &'a Config,
+    pub(crate) eff: &'a EffThresholds,
+    pub(crate) gauge: &'a GaugeTracker,
+    pub(crate) proto: FastProto,
+    pub(crate) has_ufcs_pr: bool,
+    pub(crate) pacer_step_ma: i64,
+    pub(crate) series: CellSeries,
+    pub(crate) vbat: CellMv,
+    pub(crate) vbus_mv: i64,
     /// DT-driven CP VBUS headroom warning threshold (mV); 0 defaults to `CP_VBUS_WARN_MV`.
-    pub vbus_warn_mv: i64,
-    pub ibat_ibus: BusMa,
-    pub soc: i64,
-    pub discharging: bool,
-    pub v_high_ok: bool,
-    pub led_on: bool,
-    pub cap: BusMa,
-    pub tfg_protect: Option<BusMa>,
-    pub thermal_ceil: BusMa,
-    pub kernel_safety: Option<BusMa>,
-    pub now_ms: u64,
-    pub dt_ms: i64,
-    pub target: BusMa,
-    pub last_written: BusMa,
-    pub cool_mode: bool,
+    pub(crate) vbus_warn_mv: i64,
+    pub(crate) ibat_ibus: BusMa,
+    pub(crate) soc: i64,
+    pub(crate) discharging: bool,
+    pub(crate) v_high_ok: bool,
+    pub(crate) led_on: bool,
+    pub(crate) cap: BusMa,
+    pub(crate) tfg_protect: Option<BusMa>,
+    pub(crate) thermal_ceil: BusMa,
+    pub(crate) kernel_safety: Option<BusMa>,
+    pub(crate) now_ms: u64,
+    pub(crate) dt_ms: i64,
+    pub(crate) target: BusMa,
+    pub(crate) last_written: BusMa,
+    pub(crate) cool_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CvOutput {
-    pub adjust: i64,
-    pub should_write: bool,
-    pub force_write: bool,
-    pub target_current: BusMa,
-    pub win_voter: VoteSource,
-    pub pps_floor_relief: bool,
+pub(crate) struct CvOutput {
+    pub(crate) adjust: i64,
+    pub(crate) should_write: bool,
+    pub(crate) force_write: bool,
+    pub(crate) target_current: BusMa,
+    pub(crate) win_voter: VoteSource,
+    pub(crate) pps_floor_relief: bool,
 }
 
 /// Continuous non-latching physics CC-CV voter.
@@ -474,31 +474,31 @@ pub struct CvOutput {
 /// or permanent `SoftRatchet::locked`; bounds transient calm windows to `4.0–4.5s` and recovers
 /// `ov_soft_cap` smoothly whenever voltage sits below `setpoint - eff_dv_dead`.
 #[derive(Clone, Debug, Default)]
-pub struct VoltageCvVoter {
-    pub integral_mvs: i64,
-    pub last_error: i64,
-    pub last_ms: u64,
-    pub last_raise_ms: u64,
-    pub last_down_ms: u64,
-    pub post_cut_calm_until_ms: u64,
+pub(crate) struct VoltageCvVoter {
+    pub(crate) integral_mvs: i64,
+    pub(crate) last_error: i64,
+    pub(crate) last_ms: u64,
+    pub(crate) last_raise_ms: u64,
+    pub(crate) last_down_ms: u64,
+    pub(crate) post_cut_calm_until_ms: u64,
     /// Recovering soft ceiling armed by overvolt/CP/HW-trip cuts (never permanently locked).
-    pub ov_soft_cap: Option<BusMa>,
-    pub ov_episodes: u8,
-    pub last_vbus_cut_ms: u64,
-    pub dcir: DcirMonitor,
-    pub hw_trip: HwTripDetector,
-    pub pps_floor: PpsVbusFloorGuard,
+    pub(crate) ov_soft_cap: Option<BusMa>,
+    pub(crate) ov_episodes: u8,
+    pub(crate) last_vbus_cut_ms: u64,
+    pub(crate) dcir: DcirMonitor,
+    pub(crate) hw_trip: HwTripDetector,
+    pub(crate) pps_floor: PpsVbusFloorGuard,
 }
 
 impl VoltageCvVoter {
-    pub fn reset_for_proto_switch(&mut self, now_t: u64) {
+    pub(crate) fn reset_for_proto_switch(&mut self, now_t: u64) {
         *self = Self {
             last_ms: now_t,
             ..Self::default()
         };
     }
 
-    pub fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat: CellMv, now_t: u64) {
+    pub(crate) fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat: CellMv, now_t: u64) {
         self.integral_mvs = 0;
         self.last_error = eff.setpoint - vbat.0;
         self.last_ms = now_t;
@@ -512,11 +512,11 @@ impl VoltageCvVoter {
         self.pps_floor.clear();
     }
 
-    pub const fn calm_active(&self, now_ms: u64) -> bool {
+    pub(crate) const fn calm_active(&self, now_ms: u64) -> bool {
         self.post_cut_calm_until_ms > 0 && now_ms < self.post_cut_calm_until_ms
     }
 
-    pub fn arm_calm_window(&mut self, now_ms: u64, duration_ms: u64) {
+    pub(crate) fn arm_calm_window(&mut self, now_ms: u64, duration_ms: u64) {
         let until = now_ms.saturating_add(duration_ms);
         if until > self.post_cut_calm_until_ms {
             self.post_cut_calm_until_ms = until;
@@ -525,7 +525,7 @@ impl VoltageCvVoter {
 
     /// Record any overvoltage / FAILSAFE / HW-trip / CP-headroom cut:
     /// clears upward integral, arms bounded 4.5s calm window, and lowers recovering `ov_soft_cap`.
-    pub fn record_protection_cut(&mut self, cut_target: BusMa, count_episode: bool, now_ms: u64) {
+    pub(crate) fn record_protection_cut(&mut self, cut_target: BusMa, count_episode: bool, now_ms: u64) {
         self.integral_mvs = 0;
         self.pps_floor.clear();
         self.arm_calm_window(now_ms, POST_CUT_CALM_MS);
@@ -539,7 +539,7 @@ impl VoltageCvVoter {
     }
 
     /// Quantization-aware upward deadband (mV) preventing discrete step limit cycles.
-    pub const fn eff_upward_deadband_mv(&self, step_ma: i64, r_bus_mohm: i64) -> i64 {
+    pub(crate) const fn eff_upward_deadband_mv(&self, step_ma: i64, r_bus_mohm: i64) -> i64 {
         let step_dv = (step_ma * r_bus_mohm) / 1000;
         let capped = if step_dv > 35 { 35 } else { step_dv };
         let raw = capped + 6;
@@ -547,7 +547,7 @@ impl VoltageCvVoter {
     }
 
     /// Observe gauge/DCIR dynamics once per tick before `step()`.
-    pub fn observe_dynamics(&mut self, obs: DynamicsObs<'_>) {
+    pub(crate) fn observe_dynamics(&mut self, obs: DynamicsObs<'_>) {
         if self.post_cut_calm_until_ms > 0 && obs.now_ms >= self.post_cut_calm_until_ms {
             self.post_cut_calm_until_ms = 0;
         }
@@ -913,7 +913,7 @@ impl VoltageCvVoter {
         (BusMa(target.max(0)), 0, false, false, false)
     }
 
-    pub fn step(&mut self, inp: &CvInput<'_>) -> CvOutput {
+    pub(crate) fn step(&mut self, inp: &CvInput<'_>) -> CvOutput {
         let (cv_target, adjust, wants_write, force_write, raw_floor_relief) =
             self.compute_voltage_cv_vote(inp);
         let dec = MinArbiter::arbitrate(ArbiterReq {

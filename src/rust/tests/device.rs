@@ -1110,7 +1110,6 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
     // 5. write_state_file clears TARGET_MA=0 when not engaged (Idle phase automatically drops ActiveSession)
     configure_mock_hw(&env, OP13_HW);
     let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
     ctl.engine.phase = ChargePhase::Idle;
     ctl.write_state_file();
     let state_txt = fs::read_to_string(env.state_file()).unwrap();

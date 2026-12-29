@@ -11,12 +11,12 @@
 use crate::control::proto::FastProto;
 use crate::units::BusMa;
 
-pub const MAX_STEP_EMERG_PCT: i64 = 12;
-pub const MAX_STEP_HARD_RED_PCT: i64 = 20;
+const MAX_STEP_EMERG_PCT: i64 = 12;
+const MAX_STEP_HARD_RED_PCT: i64 = 20;
 
 /// Deterministic safety-first tie-break attribution order (highest to lowest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VoteSource {
+pub(crate) enum VoteSource {
     KernelSafety,
     Failsafe,
     CpHeadroom,
@@ -28,7 +28,7 @@ pub enum VoteSource {
 }
 
 impl VoteSource {
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             VoteSource::KernelSafety => "KERNEL_SAFETY",
             VoteSource::Failsafe => "FAILSAFE",
@@ -44,68 +44,68 @@ impl VoteSource {
 
 /// Unconditional upper-bound votes evaluated by `MinArbiter` (zero privilege bypasses).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MinVotes {
+pub(crate) struct MinVotes {
     /// Active OEM hardware/connector safety upper bound (`<PROTO>_CURR/status` & `cp_fault`).
-    pub kernel_safety: Option<BusMa>,
+    pub(crate) kernel_safety: Option<BusMa>,
     /// Live `FAILSAFE` pullback ceiling (`vbat >= cfg.failsafe`).
-    pub failsafe: Option<BusMa>,
+    pub(crate) failsafe: Option<BusMa>,
     /// 11V/10.5V CP bus headroom protection ceiling (`CP_HEADROOM`).
-    pub cp_headroom: Option<BusMa>,
+    pub(crate) cp_headroom: Option<BusMa>,
     /// Read-only `T_FG` protection-board soft-derate ceiling (keeps die temp below 80.0°C `TFG_VOTER`).
-    pub tfg_protect: Option<BusMa>,
+    pub(crate) tfg_protect: Option<BusMa>,
     /// Velocity-PI thermal ceiling.
-    pub thermal: Option<BusMa>,
+    pub(crate) thermal: Option<BusMa>,
     /// Emergency overvoltage / HW-trip cut ceiling (`HARD_RED` / `EMERG` / `HW_TRIP`).
-    pub overvolt_cut: Option<BusMa>,
+    pub(crate) overvolt_cut: Option<BusMa>,
     /// Continuous voltage / CC-CV regulation target ceiling.
-    pub voltage_cv: Option<BusMa>,
+    pub(crate) voltage_cv: Option<BusMa>,
     /// Protocol / adapter / `BASE_MAX_VOTER` / `PR_ADAPTER_LIMIT_VOTER` effective cap.
-    pub cap: Option<BusMa>,
+    pub(crate) cap: Option<BusMa>,
 }
 
 /// Typed arbitration input for `MinArbiter::arbitrate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArbiterReq {
-    pub votes: MinVotes,
-    pub adjust: i64,
-    pub wants_write: bool,
-    pub force_write: bool,
-    pub last_written: BusMa,
+pub(crate) struct ArbiterReq {
+    pub(crate) votes: MinVotes,
+    pub(crate) adjust: i64,
+    pub(crate) wants_write: bool,
+    pub(crate) force_write: bool,
+    pub(crate) last_written: BusMa,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArbiterDecision {
-    pub target: BusMa,
-    pub adjust: i64,
-    pub should_write: bool,
-    pub force_write: bool,
-    pub win_voter: VoteSource,
+pub(crate) struct ArbiterDecision {
+    pub(crate) target: BusMa,
+    pub(crate) adjust: i64,
+    pub(crate) should_write: bool,
+    pub(crate) force_write: bool,
+    pub(crate) win_voter: VoteSource,
 }
 
 /// Typed input for physics-based Ohm's-law emergency / hard-red overvoltage current cuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OvervoltCutReq {
-    pub proto: FastProto,
-    pub discharging: bool,
-    pub ibat_ibus: BusMa,
-    pub target: BusMa,
-    pub last_written: BusMa,
+pub(crate) struct OvervoltCutReq {
+    pub(crate) proto: FastProto,
+    pub(crate) discharging: bool,
+    pub(crate) ibat_ibus: BusMa,
+    pub(crate) target: BusMa,
+    pub(crate) last_written: BusMa,
     /// Bus-referred effective internal resistance (`mV` per `1000 mA` bus current, >= 30 mΩ).
-    pub r_bus_mohm: i64,
+    pub(crate) r_bus_mohm: i64,
     /// Voltage overshoot above `eff.setpoint` (mV, >= 1).
-    pub exceed_sp_mv: i64,
+    pub(crate) exceed_sp_mv: i64,
     /// Minimum regulated bus floor for this protocol (`500 mA` UFCS PR=1, `300 mA` otherwise).
-    pub min_bus_ma: i64,
+    pub(crate) min_bus_ma: i64,
     /// Optional PPS VBUS-floor anti-windup floor (prevents mild <=3mV EMERG from collapsing to 300mA).
-    pub pps_stall_floor: Option<i64>,
+    pub(crate) pps_stall_floor: Option<i64>,
 }
 
-pub struct MinArbiter;
+pub(crate) struct MinArbiter;
 
 impl MinArbiter {
     /// Compute the unconditional minimum across all `Some(...)` votes in `req.votes`
     /// with deterministic tie-break attribution.
-    pub fn arbitrate(req: ArbiterReq) -> ArbiterDecision {
+    pub(crate) fn arbitrate(req: ArbiterReq) -> ArbiterDecision {
         let ranked = [
             (VoteSource::KernelSafety, req.votes.kernel_safety),
             (VoteSource::Failsafe, req.votes.failsafe),
@@ -197,12 +197,12 @@ impl MinArbiter {
     }
 
     /// Physics-based Ohm's-law overvoltage cut for `HARD_RED` (`vbat >= eff.hard_red`).
-    pub fn build_hard_red_cut(req: OvervoltCutReq) -> BusMa {
+    pub(crate) fn build_hard_red_cut(req: OvervoltCutReq) -> BusMa {
         Self::build_physics_cut(req, 20, 8, MAX_STEP_HARD_RED_PCT, true, false).1
     }
 
     /// Physics-based Ohm's-law overvoltage cut for `EMERG` (`vbat > eff.volt_max`).
-    pub fn build_emerg_cut(req: OvervoltCutReq, exceed_vmax_mv: i64) -> (i64, BusMa) {
+    pub(crate) fn build_emerg_cut(req: OvervoltCutReq, exceed_vmax_mv: i64) -> (i64, BusMa) {
         let min_pct = (2 + exceed_vmax_mv / 3).clamp(2, 8);
         let apply_pps_extra = exceed_vmax_mv >= 3;
         let honor_pps_stall_floor = req.proto == FastProto::Pps && exceed_vmax_mv <= 3;

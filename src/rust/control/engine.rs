@@ -5,7 +5,7 @@
 
 use crate::config::Config;
 use crate::control::arbiter::{ArbiterReq, MinArbiter, MinVotes, OvervoltCutReq, VoteSource};
-pub use crate::control::contract::{
+use crate::control::contract::{
     ControlOut, CsvRowData, DesiredHooks, DesiredHw, StartupObs, StateSnapshot, StockCsvSample,
     StockCsvTracker, ThermalSnapshot, TickEvent, TickObs, TickOutput,
 };
@@ -34,28 +34,28 @@ use crate::power::{cap_for_proto_req, ProtoCapReq};
 use crate::sys::{is_valid_cell_vbat_mv, BatteryLog, MODULE_VERSION};
 use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
-pub const FAILSAFE_MAX_TRIPS: u8 = 2;
-pub const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
+pub(crate) const FAILSAFE_MAX_TRIPS: u8 = 2;
+const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
 /// Adaptive session CV voltage backoff (mV) applied after a 1st FAILSAFE recovery
 /// to widen headroom below `failsafe` on marginal/aging cells without affecting healthy sessions.
-pub const FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV: i64 = 20;
+const FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV: i64 = 20;
 /// Quiescent high-SOC FAILSAFE_HOLD recovery:
 /// 1) When `CHG_DISABLE=1` holds zero-current rest (`ibat <= 50mA`) below `warn_zone - 60mV`
 ///    (`setpoint - 120mV`, e.g. 4440mV OP13 / 4350mV PJD110) for >= 5s, allow derated re-engage;
 /// 2) If resting OCV at very high SOC (e.g. >=92%) stays above `calm_vbat_max` but remains safely
 ///    below `stop_zone - 30mV` at zero current for >= 30s, hand over cleanly to stock (`FailsafeBreaker`)
 ///    so `CHG_DISABLE=1` can never permanently deadlock late-CV charging.
-pub const FAILSAFE_CALM_RECOVER_MARGIN_MV: i64 = 60;
-pub const FAILSAFE_CALM_RECOVER_MS: u64 = 5000;
-pub const FAILSAFE_HIGH_SOC_HANDOVER_MS: u64 = 30_000;
-pub const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
+const FAILSAFE_CALM_RECOVER_MARGIN_MV: i64 = 60;
+const FAILSAFE_CALM_RECOVER_MS: u64 = 5000;
+const FAILSAFE_HIGH_SOC_HANDOVER_MS: u64 = 30_000;
+const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
 /// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
-pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
+pub(crate) const ADSP_VOOC_RATCHET_SOC: i64 = 76;
 /// QCOM coprocessor `PPSMonitorThread` `timer[1]` MOS watchdog guard threshold (ms):
 /// release cleanly to stock just ahead of firmware's `3000 ms` `MOS_TIMEOUT`.
-pub const QCOM_PPS_MOS_WD_GUARD_MS: u64 = 2600;
+pub(crate) const QCOM_PPS_MOS_WD_GUARD_MS: u64 = 2600;
 
-pub fn compute_failsafe_derate_cap(
+pub(crate) fn compute_failsafe_derate_cap(
     trip_ibus: i64,
     target_current: i64,
     derate_floor_ma: i64,
@@ -73,7 +73,7 @@ pub fn compute_failsafe_derate_cap(
     BusMa(next.max(300))
 }
 
-pub fn post_timer_reset_target(
+pub(crate) fn post_timer_reset_target(
     prev_target: BusMa,
     post_ibus: BusMa,
     discharging: bool,
@@ -97,7 +97,7 @@ pub fn post_timer_reset_target(
     BusMa(t.max(floor).max(0))
 }
 
-pub const fn is_ht_hold_active(
+const fn is_ht_hold_active(
     ht_hold_exists: bool,
     temp: Option<i64>,
     max_t: i64,
@@ -160,7 +160,7 @@ struct CutRequest {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HoldState {
+pub(crate) enum HoldState {
     FailsafeLatch {
         calm_since_ms: u64,
         rest_since_ms: u64,
@@ -175,33 +175,33 @@ pub enum HoldState {
 
 /// State that exists ONLY during active fast-charge control (dropped automatically on exit).
 #[derive(Clone, Debug)]
-pub struct ActiveSession {
-    pub proto: FastProto,
-    pub pacer: ActuatorPacer,
-    pub target: BusMa,
-    pub ceiling: BusMa,
-    pub last_written: BusMa,
-    pub last_win_voter: Option<VoteSource>,
-    pub cv: VoltageCvVoter,
-    pub gauge: GaugeTracker,
-    pub full_term: FullTermTracker,
-    pub peak_tracker: SustainedPeakTracker,
-    pub safety_shadow: KernelSafetyShadowTracker,
-    pub saw_high_v: bool,
-    pub tr_throttle: TrThrottleTracker,
-    pub renegotiate_until_ms: u64,
-    pub drop_lo_since_ms: u64,
-    pub gate_log_ms: u64,
-    pub last_timer_reset_ms: u64,
+pub(crate) struct ActiveSession {
+    pub(crate) proto: FastProto,
+    pub(crate) pacer: ActuatorPacer,
+    pub(crate) target: BusMa,
+    pub(crate) ceiling: BusMa,
+    pub(crate) last_written: BusMa,
+    pub(crate) last_win_voter: Option<VoteSource>,
+    pub(crate) cv: VoltageCvVoter,
+    pub(crate) gauge: GaugeTracker,
+    pub(crate) full_term: FullTermTracker,
+    pub(crate) peak_tracker: SustainedPeakTracker,
+    pub(crate) safety_shadow: KernelSafetyShadowTracker,
+    pub(crate) saw_high_v: bool,
+    pub(crate) tr_throttle: TrThrottleTracker,
+    pub(crate) renegotiate_until_ms: u64,
+    pub(crate) drop_lo_since_ms: u64,
+    pub(crate) gate_log_ms: u64,
+    pub(crate) last_timer_reset_ms: u64,
     /// Active post-`TIMER_RESET` recovery/hold verifier (auto-dropped on any exit or protocol switch).
-    pub tr_verify: Option<TrVerify>,
-    pub failsafe_hits: i64,
-    pub failsafe_since_ms: u64,
-    pub failsafe_last_hit_ms: u64,
-    pub failsafe_trip_ibus: i64,
-    pub zero_ibat_hits: i64,
-    pub pps_zero_ibat_since_ms: u64,
-    pub ladder_dead: bool,
+    pub(crate) tr_verify: Option<TrVerify>,
+    pub(crate) failsafe_hits: i64,
+    pub(crate) failsafe_since_ms: u64,
+    pub(crate) failsafe_last_hit_ms: u64,
+    pub(crate) failsafe_trip_ibus: i64,
+    pub(crate) zero_ibat_hits: i64,
+    pub(crate) pps_zero_ibat_since_ms: u64,
+    pub(crate) ladder_dead: bool,
 }
 
 impl ActiveSession {
@@ -243,15 +243,15 @@ impl ActiveSession {
 
 /// AP-side thermal/T_FG/warm-hook assist state for Qualcomm ADSP/SOCCP SVOOC (no PID, no voltage-curve hooks).
 #[derive(Clone, Debug)]
-pub struct AdspAssistSession {
-    pub vooc_curr_ma: BusMa,
-    pub ceiling: BusMa,
-    pub pacer: ActuatorPacer,
-    pub safety_shadow: KernelSafetyShadowTracker,
+pub(crate) struct AdspAssistSession {
+    pub(crate) vooc_curr_ma: BusMa,
+    pub(crate) ceiling: BusMa,
+    pub(crate) pacer: ActuatorPacer,
+    pub(crate) safety_shadow: KernelSafetyShadowTracker,
 }
 
 #[derive(Clone, Debug)]
-pub enum ChargePhase {
+pub(crate) enum ChargePhase {
     Idle,
     Hold(HoldState),
     Active(Box<ActiveSession>),
@@ -262,47 +262,47 @@ pub enum ChargePhase {
 /// UFCS/PPS: arms at >=37.0°C and releases at <=35.0°C (preserves real skin temp during cold charging).
 /// SVOOC (`SVOOC_CV_ENABLE=1`): arms at >=33.0°C (above kernel 32.1°C `oplus_comm_check_shell_temp`
 /// cutoff, ahead of OEM 38.0°C SVOOC shell derate) and releases at <=31.5°C.
-pub const SHELL_GATE_ON_01C: i64 = 370;
-pub const SHELL_GATE_OFF_01C: i64 = 350;
-pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
-pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
+pub(crate) const SHELL_GATE_ON_01C: i64 = 370;
+pub(crate) const SHELL_GATE_OFF_01C: i64 = 350;
+pub(crate) const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
+pub(crate) const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
 
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
-pub struct SessionMemory {
-    pub thermal: ThermalState,
-    pub tfg_guard: TfgGuardState,
-    pub csv_tail: StockCsvTracker,
-    pub shell_gate_active: bool,
-    pub cool_mode_active: bool,
-    pub night_active: bool,
-    pub dropped_to_5v: bool,
-    pub drop_count: i64,
-    pub last_drop_ms: u64,
-    pub drop_soc_ref: i64,
-    pub drop_temp_ref: i64,
-    pub timer_reset_count: i64,
+pub(crate) struct SessionMemory {
+    pub(crate) thermal: ThermalState,
+    pub(crate) tfg_guard: TfgGuardState,
+    pub(crate) csv_tail: StockCsvTracker,
+    pub(crate) shell_gate_active: bool,
+    pub(crate) cool_mode_active: bool,
+    pub(crate) night_active: bool,
+    pub(crate) dropped_to_5v: bool,
+    pub(crate) drop_count: i64,
+    pub(crate) last_drop_ms: u64,
+    pub(crate) drop_soc_ref: i64,
+    pub(crate) drop_temp_ref: i64,
+    pub(crate) timer_reset_count: i64,
     /// Per-protocol bitmask (`FastProto::tr_latch_bit()`) disabling on-demand Timer Reset
     /// after a failed reset or relapse without cross-contaminating other protocols.
-    pub tr_latched_mask: u8,
-    pub proto_lost_hits: i64,
-    pub failsafe_trip_count: u8,
-    pub ovp_cap_ma: Option<BusMa>,
-    pub ovp_backoff_mv: i64,
-    pub conservative_cell: bool,
+    pub(crate) tr_latched_mask: u8,
+    pub(crate) proto_lost_hits: i64,
+    pub(crate) failsafe_trip_count: u8,
+    pub(crate) ovp_cap_ma: Option<BusMa>,
+    pub(crate) ovp_backoff_mv: i64,
+    pub(crate) conservative_cell: bool,
 }
 
 impl SessionMemory {
-    pub const fn is_tr_latched(&self, proto: FastProto) -> bool {
+    pub(crate) const fn is_tr_latched(&self, proto: FastProto) -> bool {
         (self.tr_latched_mask & proto.tr_latch_bit()) != 0
     }
 
-    pub fn latch_tr(&mut self, proto: FastProto) {
+    pub(crate) fn latch_tr(&mut self, proto: FastProto) {
         self.tr_latched_mask |= proto.tr_latch_bit();
     }
 }
 
-pub struct ControlEngine {
+pub(crate) struct ControlEngine {
     pub(crate) cfg: Config,
     pub(crate) policy: DevicePolicy,
     pub(crate) caps: PlatformCaps,
@@ -327,7 +327,7 @@ pub struct ControlEngine {
 }
 
 impl ControlEngine {
-    pub fn new(
+    pub(crate) fn new(
         mut cfg: Config,
         policy: DevicePolicy,
         caps: PlatformCaps,
@@ -379,37 +379,53 @@ impl ControlEngine {
 
     // ---- Queries & Snapshots ----
 
-    pub fn active(&self) -> Option<&ActiveSession> {
+    pub(crate) fn active(&self) -> Option<&ActiveSession> {
         match &self.phase {
             ChargePhase::Active(a) => Some(a),
             _ => None,
         }
     }
 
-    pub fn active_mut(&mut self) -> Option<&mut ActiveSession> {
+    fn active_mut(&mut self) -> Option<&mut ActiveSession> {
         match &mut self.phase {
             ChargePhase::Active(a) => Some(a),
             _ => None,
         }
     }
 
-    pub fn is_engaged(&self) -> bool {
+    /// Invalidate cached hardware target after I/O clears the active current node during Timer Reset.
+    pub(super) fn mark_tr_hw_cleared(&mut self) {
+        if let Some(a) = self.active_mut() {
+            a.last_written = BusMa(-1);
+        }
+    }
+
+    /// Record a transient I/O abort at the start of Timer Reset without releasing `Active`.
+    pub(super) fn abort_tr_io(&mut self, now_ms: u64) {
+        if let Some(a) = self.active_mut() {
+            a.last_timer_reset_ms = now_ms;
+            a.cv.last_ms = now_ms;
+        }
+        self.session.thermal.reset_window(self.batt.batt_temp, now_ms);
+    }
+
+    pub(crate) fn is_engaged(&self) -> bool {
         matches!(self.phase, ChargePhase::Active(_))
     }
 
-    pub fn is_adsp_assist(&self) -> bool {
+    pub(crate) fn is_adsp_assist(&self) -> bool {
         matches!(self.phase, ChargePhase::AdspVoocAssist(_))
     }
 
-    pub fn is_failsafe_latched(&self) -> bool {
+    pub(crate) fn is_failsafe_latched(&self) -> bool {
         matches!(self.phase, ChargePhase::Hold(HoldState::FailsafeLatch { .. }))
     }
 
-    pub fn is_high_temp_hold(&self) -> bool {
+    pub(crate) fn is_high_temp_hold(&self) -> bool {
         matches!(self.phase, ChargePhase::Hold(HoldState::HighTemp))
     }
 
-    pub fn target_ma(&self) -> i64 {
+    pub(crate) fn target_ma(&self) -> i64 {
         match &self.phase {
             ChargePhase::Active(a) => a.target.0,
             ChargePhase::AdspVoocAssist(adsp) => adsp.vooc_curr_ma.0,
@@ -423,7 +439,7 @@ impl ControlEngine {
         self.batt.vbat_mv >= self.eff.stop || self.batt.ui_soc >= self.cfg.soc_cv_only
     }
 
-    pub fn phase_name(&self) -> &'static str {
+    pub(crate) fn phase_name(&self) -> &'static str {
         match &self.phase {
             ChargePhase::Hold(HoldState::FailsafeLatch { .. }) => "failsafe",
             ChargePhase::Hold(HoldState::FailsafeBreaker) => "failsafe_latched",
@@ -448,9 +464,9 @@ impl ControlEngine {
         }
     }
 
-    pub fn state_snapshot(&self) -> StateSnapshot {
+    pub(crate) fn state_snapshot(&self) -> StateSnapshot {
         let in_cv = self.is_in_cv_zone();
-        let (engaged, cv_only, target_ma, ceiling_ma, thermal_pred) = match &self.phase {
+        let (engaged, in_cv_zone, target_ma, ceiling_ma, thermal_pred) = match &self.phase {
             ChargePhase::Active(a) => (
                 true,
                 in_cv,
@@ -477,7 +493,7 @@ impl ControlEngine {
         StateSnapshot {
             phase: self.phase_name(),
             engaged,
-            cv_only,
+            in_cv_zone,
             target_ma,
             ceiling_ma,
             thermal_pred,
@@ -487,7 +503,7 @@ impl ControlEngine {
         }
     }
 
-    pub fn thermal_snapshot(&self) -> ThermalSnapshot {
+    pub(super) fn thermal_snapshot(&self) -> ThermalSnapshot {
         ThermalSnapshot {
             temp01: self.batt.batt_temp,
             pred: if self.session.thermal.init { self.session.thermal.pred } else { self.batt.batt_temp },
@@ -496,15 +512,15 @@ impl ControlEngine {
         }
     }
 
-    pub fn needs_health_check(&self, now_ms: u64) -> bool {
+    pub(crate) fn needs_health_check(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.ladder_health_ms) >= 60_000
     }
 
-    pub fn mark_write_fail(&mut self) {
+    pub(crate) fn mark_write_fail(&mut self) {
         self.write_fail = true;
     }
 
-    pub fn latch_tr_unavailable(&mut self, proto: FastProto) {
+    pub(crate) fn latch_tr_unavailable(&mut self, proto: FastProto) {
         self.session.latch_tr(proto);
         if let Some(a) = self.active_mut() {
             if a.proto == proto {
@@ -513,7 +529,7 @@ impl ControlEngine {
         }
     }
 
-    pub fn on_clear_chg_disable_failed(&mut self) {
+    pub(crate) fn on_clear_chg_disable_failed(&mut self) {
         self.enter_phase(
             ChargePhase::Hold(HoldState::FailsafeLatch {
                 calm_since_ms: 0,
@@ -524,19 +540,19 @@ impl ControlEngine {
         self.write_fail = true;
     }
 
-    pub fn v_high_ok(&self) -> bool {
+    pub(crate) fn v_high_ok(&self) -> bool {
         let th = FastProto::from_chgtype(self.batt.charge_type)
             .map_or(5000, FastProto::high_v_mv);
         self.batt.wired_vbus_mv > th
     }
 
-    pub fn ibat_ibus(&self) -> BusMa {
+    pub(crate) fn ibat_ibus(&self) -> BusMa {
         self.policy
             .cell_series
             .cell_to_bus(CellMa(self.batt.ibat_ma), self.v_high_ok())
     }
 
-    pub fn effective_cap_ma(&self) -> i64 {
+    pub(crate) fn effective_cap_ma(&self) -> i64 {
         match self.session.ovp_cap_ma {
             Some(ovp) if self.cap_current > 0 => self.cap_current.min(ovp.0),
             Some(ovp) => ovp.0,
@@ -544,7 +560,7 @@ impl ControlEngine {
         }
     }
 
-    pub fn temp_bounds(
+    pub(crate) fn temp_bounds(
         &self,
         warm_stat: Option<&WarmStat>,
         svooc_stat: Option<&SvoocStat>,
@@ -558,7 +574,7 @@ impl ControlEngine {
     /// `0` acts as a manual conf-only bypass escape hatch), AP VOOCPHY hardware (DT 2/3, or runtime
     /// `ap_seen > 0` when DT is absent — never when DT=1 ADSP), loaded `cvchg.ko`, and verified
     /// kernel `svooc_stat` hooks.
-    pub fn proto_eligible(
+    pub(crate) fn proto_eligible(
         &self,
         proto: FastProto,
         cvchg_loaded: bool,
@@ -600,7 +616,7 @@ impl ControlEngine {
         }
     }
 
-    pub fn refresh_eff(&mut self, cvchg_loaded: bool) {
+    pub(crate) fn refresh_eff(&mut self, cvchg_loaded: bool) {
         let ct = FastProto::from_chgtype(self.batt.charge_type).map_or(15, FastProto::chgtype);
         let ladder_avail = cvchg_loaded
             && self.cfg.ladder_hook_enable == 1
@@ -696,7 +712,7 @@ impl ControlEngine {
     }
 
     /// Derive the complete declarative desired hardware state directly from `self.phase` (pure `&self`).
-    pub fn desired_hw(
+    pub(crate) fn desired_hw(
         &self,
         warm_stat: Option<&WarmStat>,
         svooc_stat: Option<&SvoocStat>,
@@ -951,7 +967,7 @@ impl ControlEngine {
                 let pd = a.pacer.commit(PacerInput {
                     raw_ma: a.target.0,
                     hard_cap_ma: hard_cap,
-                    cv_only: in_cv,
+                    in_cv_zone: in_cv,
                     urgent_cut,
                     now_ms: obs.now_ms,
                 });
@@ -1264,7 +1280,7 @@ impl ControlEngine {
 
     // ---- Public Lifecycle Entry Points ----
 
-    pub fn apply_ladder_health(&mut self, puc_stat: &str, ladder_hook_on: bool) -> Vec<TickEvent> {
+    pub(crate) fn apply_ladder_health(&mut self, puc_stat: &str, ladder_hook_on: bool) -> Vec<TickEvent> {
         let mut ev = Vec::new();
         let parts: Vec<&str> = puc_stat.split_whitespace().collect();
         if parts.len() < 4 {
@@ -1294,7 +1310,7 @@ impl ControlEngine {
         ev
     }
 
-    pub fn apply_config_update(
+    pub(crate) fn apply_config_update(
         &mut self,
         cfg: Config,
         new_policy: DevicePolicy,
@@ -1345,7 +1361,7 @@ impl ControlEngine {
         ev
     }
 
-    pub fn init_session(&mut self, obs: &StartupObs) -> (DesiredHw, Vec<TickEvent>) {
+    pub(crate) fn init_session(&mut self, obs: &StartupObs) -> (DesiredHw, Vec<TickEvent>) {
         let mut ev = Vec::new();
         let tb = self.temp_bounds(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref());
         Self::log(
@@ -1426,7 +1442,7 @@ impl ControlEngine {
         (hw, ev)
     }
 
-    pub fn finish_timer_reset(
+    pub(crate) fn finish_timer_reset(
         &mut self,
         post_batt: Option<BatteryLog>,
         post_now_ms: u64,
@@ -1548,7 +1564,7 @@ impl ControlEngine {
     // Core Deterministic Tick Pipeline
     // ========================================================================
 
-    pub fn step_tick(&mut self, obs: &TickObs) -> TickOutput {
+    pub(crate) fn step_tick(&mut self, obs: &TickObs) -> TickOutput {
         let mut ev = Vec::new();
         self.tick += 1;
         let tlog = self.tick <= 5 || self.tick % 10 == 0;
@@ -2448,7 +2464,7 @@ impl ControlEngine {
                 &self.cfg,
                 &self.eff,
                 FullTermSample {
-                    cv_only: in_cv,
+                    in_cv_zone: in_cv,
                     ui_soc: self.batt.ui_soc,
                     discharging: self.batt.discharging,
                     vbat: CellMv(self.batt.vbat_mv),
@@ -3151,7 +3167,7 @@ impl ControlEngine {
             let pd = adsp.pacer.commit(PacerInput {
                 raw_ma,
                 hard_cap_ma: Some(hard_cap),
-                cv_only: false,
+                in_cv_zone: false,
                 urgent_cut,
                 now_ms: now,
             });

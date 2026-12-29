@@ -7,11 +7,11 @@ use crate::control::thresholds::EffThresholds;
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
 
 /// 11V-bus direct-charge CP VBUS valid operating band (6.5V..10.4V).
-pub const CP_VBUS_VALID_MIN_MV: i64 = 6500;
-pub const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
+const CP_VBUS_VALID_MIN_MV: i64 = 6500;
+const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
 
 /// True when `vbus_mv` sits inside the active 11V direct-charge operating band (6.5V..10.4V).
-pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
+pub(crate) const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
     vbus_mv >= CP_VBUS_VALID_MIN_MV && vbus_mv < CP_VBUS_VALID_MAX_MV
 }
 
@@ -23,17 +23,17 @@ pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
 ///   `3.0 s` at `500 ms` `oplus_pps_monitor_work`).
 ///
 /// `PPS_VBUS_FLOOR_MARGIN_MV = 160 mV` covers BOTH branches cleanly; `1500 ms` hold beats 6th-tick exit.
-pub const PPS_STOP_BRAKE_CELL_MA: i64 = 250;
-pub const PPS_KERNEL_DEADBAND_CELL_MA: i64 = 200;
-pub const PPS_FLOOR_RELIEF_OFFSET_CELL_MA: i64 = 100;
-pub const PPS_VBUS_FLOOR_MARGIN_MV: i64 = 160;
-pub const PPS_VBUS_FLOOR_DROP_RESET_MV: i64 = 30;
-pub const PPS_VBUS_FLOOR_HOLD_MS: u64 = 1500;
+pub(crate) const PPS_STOP_BRAKE_CELL_MA: i64 = 250;
+pub(crate) const PPS_KERNEL_DEADBAND_CELL_MA: i64 = 200;
+pub(crate) const PPS_FLOOR_RELIEF_OFFSET_CELL_MA: i64 = 100;
+pub(crate) const PPS_VBUS_FLOOR_MARGIN_MV: i64 = 160;
+pub(crate) const PPS_VBUS_FLOOR_DROP_RESET_MV: i64 = 30;
+pub(crate) const PPS_VBUS_FLOOR_HOLD_MS: u64 = 1500;
 
 /// Hardware current-control channel for an active fast-charging protocol.
 /// Decouples `HwReconciler` from protocol-specific branching (`Votable` vs kernel module param).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CurrentActuator {
+pub(crate) enum CurrentActuator {
     /// `/proc/oplus-votable/<node>/force_{val,active}` (`UFCS_CURR` / `PPS_CURR`).
     Votable(&'static str),
     /// `/sys/module/cvchg/parameters/<param>` (`svooc_ibus_ma`, 0=passthrough, 300..=12700 mA).
@@ -41,7 +41,7 @@ pub enum CurrentActuator {
 }
 
 impl CurrentActuator {
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Votable(n) | Self::KernelParam(n) => n,
         }
@@ -50,7 +50,7 @@ impl CurrentActuator {
 
 /// Hardware execution strategy for on-demand adapter Timer Reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimerResetStrategy {
+pub(crate) enum TimerResetStrategy {
     /// Disabled (e.g. PPS — never pulse PPS).
     None,
     /// Brief `mmi_chg=0 -> 1` pulse (UFCS only).
@@ -61,29 +61,29 @@ pub enum TimerResetStrategy {
 
 /// Graded FAILSAFE pullback request (eliminates tick-1 cliff slam to `910 mA` floor).
 #[derive(Clone, Copy, Debug)]
-pub struct FailsafeCutReq {
-    pub cur_target: i64,
-    pub ibat_ibus: i64,
-    pub discharging: bool,
-    pub derate_floor_ma: i64,
-    pub min_bus_ma: i64,
-    pub r_bus_mohm: i64,
-    pub hits_so_far: i64,
+pub(crate) struct FailsafeCutReq {
+    pub(crate) cur_target: i64,
+    pub(crate) ibat_ibus: i64,
+    pub(crate) discharging: bool,
+    pub(crate) derate_floor_ma: i64,
+    pub(crate) min_bus_ma: i64,
+    pub(crate) r_bus_mohm: i64,
+    pub(crate) hits_so_far: i64,
     /// True when the current tick is eligible to advance FAILSAFE step-down (Tick 1, fresh >= 500ms,
     /// stale fallback window reached, or instant overvoltage), keeping step-down and hit counting in sync.
-    pub allow_step_cut: bool,
+    pub(crate) allow_step_cut: bool,
 }
 
 /// Supported direct high-voltage fast-charging protocols managed by `cvchg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastProto {
+pub(crate) enum FastProto {
     Pps,
     Ufcs,
     Svooc,
 }
 
 impl FastProto {
-    pub const fn from_chgtype(chgtype: i64) -> Option<Self> {
+    pub(crate) const fn from_chgtype(chgtype: i64) -> Option<Self> {
         match chgtype {
             8 => Some(Self::Pps),
             14 => Some(Self::Svooc),
@@ -92,7 +92,7 @@ impl FastProto {
         }
     }
 
-    pub const fn chgtype(self) -> i64 {
+    pub(crate) const fn chgtype(self) -> i64 {
         match self {
             Self::Pps => 8,
             Self::Svooc => 14,
@@ -101,7 +101,7 @@ impl FastProto {
     }
 
     /// Votable node hosting OEM safety voters (`BTB_TEMP_OVER`, `BAD_SUBBOARD`, `OCPB`, etc.).
-    pub const fn votable_node(self) -> &'static str {
+    pub(crate) const fn votable_node(self) -> &'static str {
         match self {
             Self::Pps => "PPS_CURR",
             Self::Svooc => "VOOC_CURR",
@@ -110,7 +110,7 @@ impl FastProto {
     }
 
     /// Authoritative current write channel used by `HwReconciler`.
-    pub const fn current_actuator(self) -> CurrentActuator {
+    pub(crate) const fn current_actuator(self) -> CurrentActuator {
         match self {
             Self::Pps => CurrentActuator::Votable("PPS_CURR"),
             Self::Ufcs => CurrentActuator::Votable("UFCS_CURR"),
@@ -119,7 +119,7 @@ impl FastProto {
     }
 
     /// Fine control step granularity (mA) for continuous physics CC-CV regulation.
-    pub const fn fine_step_ma(self) -> i64 {
+    pub(crate) const fn fine_step_ma(self) -> i64 {
         match self {
             Self::Ufcs => 50,
             Self::Svooc => 100,
@@ -129,7 +129,7 @@ impl FastProto {
 
     /// Minimum regulated bus current (mA) during normal CC-CV regulation (`500 mA` on UFCS PR=1
     /// matching `ufcs_pr_set_pdo`, `300 mA` otherwise).
-    pub const fn min_regulated_bus_ma(self, has_ufcs_pr: bool) -> i64 {
+    pub(crate) const fn min_regulated_bus_ma(self, has_ufcs_pr: bool) -> i64 {
         match self {
             Self::Ufcs if has_ufcs_pr => 500,
             _ => 300,
@@ -139,7 +139,7 @@ impl FastProto {
     /// Minimum bus current (mA) representable while remaining `Active`.
     /// For SVOOC `svooc_ibus_ma`, `0` means passthrough release and `1..299` returns `-EINVAL`,
     /// so any target below `300` (e.g. `KernelSafety` hard-stop `0`) must release to stock.
-    pub const fn min_active_bus_ma(self) -> i64 {
+    pub(crate) const fn min_active_bus_ma(self) -> i64 {
         match self {
             Self::Svooc => 300,
             Self::Pps | Self::Ufcs => 0,
@@ -147,7 +147,7 @@ impl FastProto {
     }
 
     /// Hardware execution strategy for on-demand adapter Timer Reset.
-    pub const fn timer_reset_strategy(self) -> TimerResetStrategy {
+    pub(crate) const fn timer_reset_strategy(self) -> TimerResetStrategy {
         match self {
             Self::Ufcs => TimerResetStrategy::MmiPulse,
             Self::Svooc => TimerResetStrategy::VoocDisableCycle,
@@ -157,12 +157,12 @@ impl FastProto {
 
     /// Protocols supporting on-demand Timer Reset (UFCS via `mmi_chg`, AP SVOOC via `VOOC_DISABLE`).
     /// Never PPS.
-    pub const fn supports_timer_reset(self) -> bool {
+    pub(crate) const fn supports_timer_reset(self) -> bool {
         !matches!(self.timer_reset_strategy(), TimerResetStrategy::None)
     }
 
     /// Unique per-protocol bitmask for `SessionMemory::tr_latched_mask`.
-    pub const fn tr_latch_bit(self) -> u8 {
+    pub(crate) const fn tr_latch_bit(self) -> u8 {
         match self {
             Self::Pps => 1 << 0,
             Self::Ufcs => 1 << 1,
@@ -172,7 +172,7 @@ impl FastProto {
 
     /// Competing fast-charge protocols to isolate during Timer Reset and detect as CPA crosstalk.
     /// Single source of truth for both isolation (`*_DISABLE=1`) and poll/grace crosstalk checks.
-    pub const fn tr_isolate_protos(self) -> &'static [Self] {
+    pub(crate) const fn tr_isolate_protos(self) -> &'static [Self] {
         match self {
             Self::Ufcs => &[Self::Svooc],
             Self::Svooc => &[Self::Ufcs, Self::Pps],
@@ -181,7 +181,7 @@ impl FastProto {
     }
 
     /// Returns true if `chgtype` belongs to any competing protocol in `tr_isolate_protos()`.
-    pub const fn is_tr_crosstalk(self, chgtype: i64) -> bool {
+    pub(crate) const fn is_tr_crosstalk(self, chgtype: i64) -> bool {
         let comps = self.tr_isolate_protos();
         let mut i = 0;
         while i < comps.len() {
@@ -194,7 +194,7 @@ impl FastProto {
     }
 
     /// Minimum VBUS (mV) required to confirm post-reset high-voltage renegotiation.
-    pub const fn tr_renegotiate_min_vbus_mv(self) -> i64 {
+    pub(crate) const fn tr_renegotiate_min_vbus_mv(self) -> i64 {
         match self {
             Self::Svooc => 7000,
             Self::Ufcs | Self::Pps => self.high_v_mv(),
@@ -202,7 +202,7 @@ impl FastProto {
     }
 
     /// Protocol disable votable node corresponding to this protocol.
-    pub const fn disable_node(self) -> &'static str {
+    pub(crate) const fn disable_node(self) -> &'static str {
         match self {
             Self::Ufcs => "UFCS_DISABLE",
             Self::Svooc => "VOOC_DISABLE",
@@ -212,7 +212,7 @@ impl FastProto {
 
     /// Protocol-aware control loop polling cadence (ms), aligned to OEM `oplus_ufcs_current_work`
     /// (`200/500 ms`), `oplus_pps_monitor_work` (`500 ms`), and AP VOOCPHY (`500 ms`).
-    pub const fn cv_poll_ms(self, vbat_mv: i64, eff: &EffThresholds) -> u64 {
+    pub(crate) const fn cv_poll_ms(self, vbat_mv: i64, eff: &EffThresholds) -> u64 {
         match self {
             Self::Svooc => {
                 if vbat_mv >= eff.warn {
@@ -233,14 +233,14 @@ impl FastProto {
         }
     }
 
-    pub const fn high_v_mv(self) -> i64 {
+    pub(crate) const fn high_v_mv(self) -> i64 {
         match self {
             Self::Pps => 5500,
             Self::Ufcs | Self::Svooc => 6500,
         }
     }
 
-    pub const fn is_bus_drop_vbus(self, vbus_mv: i64, saw_high_v: bool) -> bool {
+    pub(crate) const fn is_bus_drop_vbus(self, vbus_mv: i64, saw_high_v: bool) -> bool {
         match self {
             Self::Pps => vbus_mv < 5500,
             Self::Ufcs | Self::Svooc => vbus_mv < 6000 && saw_high_v,
@@ -248,7 +248,7 @@ impl FastProto {
     }
 
     /// Initial ramp floor (mA) on fresh ENGAGE.
-    pub fn initial_ramp_floor(
+    pub(crate) fn initial_ramp_floor(
         self,
         eff: &EffThresholds,
         vbat: CellMv,
@@ -275,7 +275,7 @@ impl FastProto {
     ///   never cliff-slamming to `910 mA` on a single transient spike (fixes GH #21 & PLC110 R4).
     /// - Tick 2+ (`hits_so_far >= 1`): aggressive pullback (`min(50% base, derate_floor_ma)`) whenever
     ///   `allow_step_cut` is true (synchronized with hit counting so stale ticks never count without cutting).
-    pub fn failsafe_cut_target(self, req: FailsafeCutReq) -> i64 {
+    pub(crate) fn failsafe_cut_target(self, req: FailsafeCutReq) -> i64 {
         let min_bus = req.min_bus_ma.max(300);
         let base = if !req.discharging && req.ibat_ibus > 0 {
             req.cur_target.min(req.ibat_ibus)
@@ -303,7 +303,7 @@ impl FastProto {
     }
 
     /// Protocol-specific extra pullback cap for `HARD_RED` and `EMERG`.
-    pub fn overvolt_pullback(
+    pub(crate) fn overvolt_pullback(
         self,
         next_curr: i64,
         discharging: bool,
@@ -325,7 +325,7 @@ impl FastProto {
 /// Anti-windup floor (bus mA) when third-party PPS VBUS is pinned on OEM `vbus_min = 2*vbat (+100mV)`.
 /// Prevents downward CV/mild-EMERG cuts from winding `target` down to `200/300 mA` while the charger
 /// physically cannot step VBUS lower (root fix for Issue #17 PKR110 300 mA deadlock).
-pub fn pps_floor_stall_min_target(
+pub(crate) fn pps_floor_stall_min_target(
     proto: FastProto,
     series: CellSeries,
     v_high_ok: bool,
@@ -351,20 +351,20 @@ pub fn pps_floor_stall_min_target(
 
 /// Decoupled observation for `PpsVbusFloorGuard::evaluate` (breaks `proto ↔ pid` cycle).
 #[derive(Clone, Copy, Debug)]
-pub struct PpsFloorObs {
-    pub proto: FastProto,
-    pub series: CellSeries,
-    pub vbat: CellMv,
-    pub vbus_mv: i64,
-    pub ibat_ibus: BusMa,
-    pub target: BusMa,
-    pub discharging: bool,
-    pub v_high_ok: bool,
-    pub eff_setpoint: i64,
-    pub gauge_fresh: bool,
-    pub gauge_seen_fresh: bool,
-    pub gauge_stale: bool,
-    pub gauge_dv_mv: i64,
+pub(crate) struct PpsFloorObs {
+    pub(crate) proto: FastProto,
+    pub(crate) series: CellSeries,
+    pub(crate) vbat: CellMv,
+    pub(crate) vbus_mv: i64,
+    pub(crate) ibat_ibus: BusMa,
+    pub(crate) target: BusMa,
+    pub(crate) discharging: bool,
+    pub(crate) v_high_ok: bool,
+    pub(crate) eff_setpoint: i64,
+    pub(crate) gauge_fresh: bool,
+    pub(crate) gauge_seen_fresh: bool,
+    pub(crate) gauge_stale: bool,
+    pub(crate) gauge_dv_mv: i64,
 }
 
 /// PPS-only VBUS-floor deadlock relief guard covering both OEM `bb0==0` (`2*vbat`, `±200 mA`) and
@@ -373,20 +373,20 @@ pub struct PpsFloorObs {
 /// while `ibat_cell - target_cell > deadband` (which would trip 6th-tick `IBAT_OVER_VOTER` exit),
 /// and issues a single bounded realignment into the kernel deadband (`ibat_cell - 100 mA`) without raising VBUS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PpsVbusFloorGuard {
-    pub armed: bool,
-    pub elapsed_ms: u64,
-    pub anchor_vbus_mv: i64,
+pub(crate) struct PpsVbusFloorGuard {
+    pub(crate) armed: bool,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) anchor_vbus_mv: i64,
 }
 
 impl PpsVbusFloorGuard {
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.armed = false;
         self.elapsed_ms = 0;
         self.anchor_vbus_mv = 0;
     }
 
-    pub fn evaluate(
+    pub(crate) fn evaluate(
         &mut self,
         obs: PpsFloorObs,
         dt_ms: i64,
