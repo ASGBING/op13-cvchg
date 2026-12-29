@@ -1333,6 +1333,116 @@ fn replay_system_id_and_delta_response_counterfactual_mitigates_ovp() {
     );
 }
 
+/// Always-on CI regression gate over synthetic, privacy-clean representative traces under
+/// `tests/fixtures/` covering Categories A, B, E, and G (runs in GitHub Actions without `.local/issue/`).
+#[test]
+fn replay_ci_synthetic_cat_a_b_e_g_fixtures() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+    // 1. Cat A: transient tick-1 FAILSAFE + -177mV IR drop across SOC 85% recovers cleanly (no 910mA lock)
+    {
+        let text = fs::read_to_string(dir.join("cat_a_failsafe_ir_drop_recovery.csv"))
+            .expect("Cat A fixture must exist");
+        let parsed = parse_csv_str(&text);
+        let meta = CompanionMeta {
+            model: Some("PJZ110".to_string()),
+            thermal_target: Some(450),
+            ufcs_power_mw: Some(100_000),
+            ..Default::default()
+        };
+        let cf = replay_csv_counterfactual(&parsed, "PJZ110", &meta, false);
+        assert_eq!(cf.replay.failsafe_latches, 0, "Cat A fixture must not FAILSAFE-latch");
+        assert_eq!(
+            cf.replay.mid_soc_floor_lock_rows, 0,
+            "Cat A fixture must eliminate 910mA floor lock, got {}",
+            cf.replay.mid_soc_floor_lock_rows
+        );
+        assert!(
+            cf.mean_delta_i_ma > 500.0,
+            "Cat A fixture counterfactual must recover substantially above legacy 910mA lock (dI={:+.1})",
+            cf.mean_delta_i_ma
+        );
+    }
+
+    // 2. Cat B: 55W PPS post-EMERG in [eff.warn, sp - 35] recovers cleanly without 300mA deadlock
+    {
+        let text = fs::read_to_string(dir.join("cat_b_pps_floor_deadlock_relief.csv"))
+            .expect("Cat B fixture must exist");
+        let parsed = parse_csv_str(&text);
+        let meta = CompanionMeta {
+            model: Some("PJZ110".to_string()),
+            thermal_target: Some(450),
+            pps_power_mw: Some(55_000),
+            ..Default::default()
+        };
+        let rep = replay_csv_records(&parsed, "PJZ110", &meta, false);
+        let cf = replay_csv_counterfactual(&parsed, "PJZ110", &meta, false);
+        assert_eq!(cf.replay.failsafe_events, 0, "Cat B fixture CF must have 0 FAILSAFE");
+        assert!(
+            rep.max_target_ma >= 4500,
+            "Cat B fixture 55W PPS must reach >=4500mA, got {}",
+            rep.max_target_ma
+        );
+        assert_eq!(
+            cf.replay.undervolt_low_curr_rows, 0,
+            "Cat B fixture must eliminate 300mA under-voltage lock, got {}",
+            cf.replay.undervolt_low_curr_rows
+        );
+        assert!(
+            cf.mean_delta_i_ma > 300.0,
+            "Cat B fixture counterfactual must recover cleanly above legacy 300mA lock (dI={:+.1})",
+            cf.mean_delta_i_ma
+        );
+    }
+
+    // 3. Cat E: 5Hz CV ticks on 1Hz stale gauge transient dip (0.4s) MUST NOT false-terminate;
+    //    subsequent 3 distinct 1Hz frames terminate cleanly (>=1.5s elapsed).
+    {
+        let text = fs::read_to_string(dir.join("cat_e_stale_5hz_term_dedup.csv"))
+            .expect("Cat E fixture must exist");
+        let parsed = parse_csv_str(&text);
+        let meta = CompanionMeta {
+            model: Some("PJZ110".to_string()),
+            thermal_target: Some(450),
+            ufcs_power_mw: Some(100_000),
+            ..Default::default()
+        };
+        let rep = replay_csv_records(&parsed, "PJZ110", &meta, false);
+        assert!(rep.terminated, "Cat E fixture must terminate on 3 distinct fresh 1Hz frames");
+        assert_eq!(rep.final_phase, "done_full");
+        let el_ms = rep.term_elapsed_ms.expect("term_elapsed_ms must be recorded");
+        assert!(
+            el_ms >= 1500,
+            "Cat E fixture must deduplicate stale 200ms ticks (>=1500ms, NOT 400ms), got {}ms",
+            el_ms
+        );
+    }
+
+    // 4. Cat G: transient 1.5s 5V dip at SOC=10% survives with 0 BUS_DROP;
+    //    sustained >=3.5s 5V drop at SOC=97% low-current CV hands over cleanly via TERMINATE_TAIL.
+    {
+        let text = fs::read_to_string(dir.join("cat_g_low_curr_5v_drop_handover.csv"))
+            .expect("Cat G fixture must exist");
+        let parsed = parse_csv_str(&text);
+        let meta = CompanionMeta {
+            model: Some("PJZ110".to_string()),
+            thermal_target: Some(450),
+            ufcs_power_mw: Some(100_000),
+            ..Default::default()
+        };
+        let rep = replay_csv_records(&parsed, "PJZ110", &meta, false);
+        assert_eq!(
+            rep.bus_drop_events, 0,
+            "Cat G fixture must survive 1.5s SOC=10% dip and not fault-drop SOC=97% tail"
+        );
+        assert!(
+            rep.tail_handover_events >= 1,
+            "Cat G fixture SOC=97% >=3.5s 5V drop must release cleanly via TERMINATE_TAIL"
+        );
+        assert_eq!(rep.final_phase, "done_full");
+    }
+}
+
 /// Automatically replays every real-device `.csv`/`.csv.gz` under `.local/issue/` when present locally,
 /// running BOTH open-loop parity replay and 2RC delta-response counterfactual replay.
 /// Gracefully no-ops in CI where `.local/` is gitignored and absent unless `CVCHG_REQUIRE_CORPUS=1`.
