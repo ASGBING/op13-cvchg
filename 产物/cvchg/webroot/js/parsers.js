@@ -85,7 +85,7 @@
     var fvDefault = num(s.POLICY_FV_DEFAULT, 4560);
     var ppsClamp = num(s.POLICY_PPS_CLAMP_MV, 4480);
     var ppsValMax = num(s.POLICY_PPS_VALIDATE_MAX_MV, Math.min(ppsClamp + 10, 4550));
-    var capMax = num(s.POLICY_UFCS_CAP_MAX || s.POLICY_CAP_MAX, 9100);
+    var capMax = num(s.POLICY_UFCS_CAP_MAX, 9100);
     var ufcsMaxW = num(s.POLICY_UFCS_MAX_W, Math.round(capMax * 11 / 1000));
     var svoocMaxW = num(s.POLICY_SVOOC_MAX_W, 0);
     var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
@@ -215,7 +215,7 @@
     } else if (code === "uv_target_out_of_range" && uv.minMv > 0 && uv.maxMv > 0) {
       base = "目标关机电压需在本机安全范围 " + uv.minMv + "–" + uv.maxMv + "mV 内";
     } else if (code === "invalid_temp_bounds") {
-      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
+      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
       base = "目标平衡温度需在 30.0 – 49.5°C 范围内";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "NIGHT_THERMAL_TARGET") {
@@ -504,9 +504,9 @@
       if (!l) continue;
       totalLines++;
       if (filter === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|SVOOC_TR_VERIFY|SVOOC_TR_LATCH|PPS_FLOOR_RELIEF|PPS_UNLOCK_55W|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|NIGHT_THERMAL|THERMAL_ANCHOR|THERMAL_RECOVER|ADV_CAPTURE|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|KERNEL_SAFETY|TFG_PROTECT|CP_HEADROOM|HW_TRIP|PPS_MOS_WD|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|PPS_FLOOR_RELIEF|PPS_UNLOCK_55W|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|NIGHT_THERMAL|THERMAL_ANCHOR|THERMAL_RECOVER|ADV_CAPTURE|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (filter === "warn") {
-        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|PPS_UNLOCK_55W_CANARY|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST|TR_LATCH|SVOOC_TR_LATCH|TIMER_RESET_GRACE_EXPIRED/.test(l)) filtered.push(l);
+        if (/FAILSAFE|HARD_RED|EMERG|CP_HEADROOM|HW_TRIP|PPS_MOS_WD|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|PPS_UNLOCK_55W_CANARY|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST|TR_LATCH|TIMER_RESET_GRACE_EXPIRED/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -676,7 +676,13 @@
     if (mAdsp) return "ADSP 温控上限 " + mAdsp[1] + " mA";
     var mAdj = /adj=(-?\d+)/.exec(raw);
     var mErr = /err=(-?\d+)/.exec(raw);
-    if (mAdj) out.push("每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%");
+    if (mAdj) {
+      var aNum = Number(mAdj[1]);
+      if (aNum === 1) out.push("升流调节");
+      else if (aNum === -1) out.push("降流调节");
+      else if (aNum === 0) out.push("维持稳定");
+      else out.push("每拍调整 " + (aNum > 0 ? "+" : "") + aNum + "%");
+    }
     if (mErr) out.push("电压误差 " + mErr[1] + " mV");
     if (out.length) return out.join(" · ");
     return raw;

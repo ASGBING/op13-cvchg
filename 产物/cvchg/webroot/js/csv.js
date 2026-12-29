@@ -222,7 +222,7 @@
     var fccRaw = kv.EST_FCC_AH || "NA";
     var fccVal = fccRaw !== "NA" ? ("~" + fccRaw + " Ah") : "不足以估算";
     var cvSocRaw = kv.CV_ONLY_SOC || "NA";
-    var cvText = cvSocRaw !== "NA" ? (cvSocRaw + "% 触发") : "未触发";
+    var cvSuffix = cvSocRaw !== "NA" ? (" · CV " + cvSocRaw + "% 触发") : "";
     var badRows = P.num(kv.BAD_ROWS, 0);
 
     var frag = document.createDocumentFragment();
@@ -231,7 +231,7 @@
     frag.appendChild(U.createKvCell("估算充入电量", ah + " Ah", wh + " Wh (梯形积分)"));
     frag.appendChild(U.createKvCell("峰值功率 / 电流", P.valOr(kv.PEAK_W, "0.0") + " W · " + P.valOr(kv.PEAK_MA, "0") + " mA", "最低 " + P.valOr(kv.MIN_W, "0.0") + " W · " + P.valOr(kv.MIN_MA, "0") + " mA"));
     frag.appendChild(U.createKvCell("温区与电压区间", P.valOr(kv.MIN_T, "0.0") + "~" + P.valOr(kv.PEAK_T, "0.0") + " °C", minV + "~" + maxV + "V · VBUS≤" + peakVbus + "V"));
-    frag.appendChild(U.createKvCell("等效容量与事件", fccVal, "保护 " + P.valOr(kv.PROTECT_HITS, 0) + " · TR " + P.valOr(kv.TIMER_DONE, 0) + " · CV " + cvText + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
+    frag.appendChild(U.createKvCell("等效容量与事件", fccVal, "保护 " + P.valOr(kv.PROTECT_HITS, 0) + " · TR " + P.valOr(kv.TIMER_DONE, 0) + cvSuffix + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
     grid.replaceChildren(frag);
   }
 

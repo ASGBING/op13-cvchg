@@ -31,7 +31,7 @@
 
   var PHASE_MAP = {
     engaged:          { text: "模块接管", cls: "ok" },
-    cv_only:          { text: "CV 只降不升", cls: "ok" },
+    cv_only:          { text: "恒压调节", cls: "ok" },
     adsp_assist:      { text: "ADSP 温控解限", cls: "ok" },
     terminated:       { text: "满充待拔线", cls: "ok" },
     done_full:        { text: "满充待拔线", cls: "ok" },
@@ -58,7 +58,7 @@
     invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C",
     invalid_value: "参数超出安全校验范围，请检查输入",
     fv_lt_setpoint: "FV 节点上限 FV_TARGET 不能小于恒压目标 SETPOINT",
-    pps_sp_needs_ladder: "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤4490mV",
+    pps_sp_needs_ladder: "关闭阶梯钩子前，请先降低 PPS_SETPOINT 至本机无钩子安全上限以内",
     write_failed: "写入配置或节点失败",
     lock_busy: "配置文件正被占用，请稍后重试",
     not_found: "目标文件不存在",
@@ -92,7 +92,7 @@
     { key: "vbat",    label: "电压", unit: "V",  color: "var(--coui-green)",   dec: 3 }
   ];
 
-  // Tab 2 全部表单字段统一定义：[confKey, inputId, label, scale, defaultVal, isHv]
+  // Tab 1 参数调优全部数值表单字段定义：[confKey, inputId, label, scale, defaultVal, isHv]
   var FORM_FIELDS = [
     ["THERMAL_TARGET",          "inThermalTarget",      "目标平衡温度",             10, 450,   false],
     ["DERATE_FLOOR_MA",         "inThermalFloor",       "温控最低电流",             1,  910,   false],
@@ -104,22 +104,17 @@
     ["PPS_CAP_MAX",             "inPpsCapMax",          "PPS_CAP_MAX",              1,  5000,  false],
     ["SVOOC_CAP_MAX",           "inSvoocCapMax",        "SVOOC_CAP_MAX",            1,  9100,  false],
     ["SOC_CV_ONLY",             "inSocCv",              "SOC_CV_ONLY",              1,  85,    false],
-    ["VBAT_CV_ONLY",            "inVbatCv",             "VBAT_CV_ONLY",             1,  4560,  false],
     ["MAX_REENGAGE",            "inMaxReengage",        "MAX_REENGAGE",             1,  3,     false],
     ["TIMER_RESET_INTERVAL",    "inTrInterval",         "TIMER_RESET_INTERVAL",     1,  180,   false],
     ["TIMER_RESET_SOC",         "inTrSoc",              "TIMER_RESET_SOC",          1,  80,    false],
     ["TIMER_RESET_MAX",         "inTrMax",              "TIMER_RESET_MAX",          1,  8,     false],
     ["TIMER_RESET_PULSE_MS",    "inTrPulse",            "TIMER_RESET_PULSE_MS",     1,  2000,  false],
     ["TIMER_RESET_VBAT_MARGIN", "inTrMargin",           "TIMER_RESET_VBAT_MARGIN",  1,  25,    false],
-    ["KP",                      "inKp",                 "KP",                       1,  2,     false],
-    ["KI",                      "inKi",                 "KI",                       1,  1,     false],
-    ["KD",                      "inKd",                 "KD",                       1,  6,     false],
     ["TERM_CURR",               "inTermCurr",           "TERM_CURR",                1,  1100,  false],
     ["TERM_SOC",                "inTermSoc",            "TERM_SOC",                 1,  100,   false],
     ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",       "FULL_HOOK_MAX_TEMP",       10, 495,   false],
     ["LADDER_MV_MARGIN",        "inLadderMargin",       "LADDER_MV_MARGIN",         1,  15,    false],
     ["RAMP_COARSE_MA",          "inRampCoarse",         "RAMP_COARSE_MA",           1,  500,   false],
-    ["RAMP_COARSE_BELOW_PCT",   "inRampPct",            "RAMP_COARSE_BELOW_PCT",    1,  100,   false],
     ["TERM_COUNT",              "inTermCount",          "TERM_COUNT",               1,  3,     false],
     ["GAUGE_RATE",              "inGaugeRate",          "GAUGE_RATE",               1,  1000,  false],
     ["VOTABLE_DIV",             "inVotableDiv",         "VOTABLE_DIV",              1,  1,     false],
@@ -160,15 +155,11 @@
   };
 
   var PID_KEYS = {
-    KP: 1,
-    KI: 1,
-    KD: 1,
     TERM_CURR: 1,
     TERM_SOC: 1,
     FULL_HOOK_MAX_TEMP: 1,
     LADDER_MV_MARGIN: 1,
     RAMP_COARSE_MA: 1,
-    RAMP_COARSE_BELOW_PCT: 1,
     TERM_COUNT: 1,
     GAUGE_RATE: 1,
     VOTABLE_DIV: 1
@@ -182,13 +173,12 @@
     FAILSAFE_HOLD:     "FAILSAFE 锁存保持",
     FAILSAFE_RECOVER:  "FAILSAFE 解锁恢复",
     FAILSAFE_BREAKER:  "过压熔断交还原厂",
-    SOFT_CAP_LOCK:     "重复过压锁定上限",
-    CV_ONLY:           "进入 CV 只降不升",
+    SOFT_CAP_LOCK:     "过压上限收敛",
+    CV_ONLY:           "进入恒压区",
     TIMER_START:       "开始 Timer Reset",
     TIMER_DONE:        "Timer Reset 完成",
     TIMER_RESET:       "触发 Timer Reset",
     TR_LATCH:          "伪插拔复位已熔断",
-    SVOOC_TR_LATCH:    "SVOOC 复位已熔断",
     TR_GRACE_EXIT:     "复位超时回退原厂",
     PROTO_LOST:        "协议掉线重协商",
     LADDER_DEAD:       "阶梯钩子停止改写",
@@ -211,6 +201,7 @@
     TFG_PROTECT:       "保护板过温降流",
     CP_HEADROOM:       "电荷泵压差降流",
     HW_TRIP:           "硬件过压跳脱降流",
+    PPS_MOS_WD:        "PPS 看门狗释放",
     stock_tail:        "原厂收尾续录",
     stock:             "原厂供电续录",
     ENGAGE:            "开始接管"

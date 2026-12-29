@@ -1367,7 +1367,7 @@ impl ControlEngine {
         Self::log(
             &mut ev,
             format!(
-                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} night={}/{:04}-{:04}->{} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} pps55w={}/{} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
+                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} night={}/{:04}-{:04}->{} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} ufcs={} vooc={} pps={} pps55w={}/{} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
                 MODULE_VERSION, self.policy.model, self.policy.cell_series.as_str(),
                 self.policy.soc_vendor.as_str(), self.policy.kmi_key, self.policy.profile_label,
                 u8::from(obs.dry_run), self.cfg.thermal_target, self.cfg.night_thermal_enable,
@@ -1376,7 +1376,7 @@ impl ControlEngine {
                 self.cfg.setpoint, self.cfg.pps_setpoint, self.policy.pps_no_ladder_clamp.0,
                 self.cfg.fv_target, self.cfg.hard_red, self.cfg.failsafe,
                 self.cfg.failsafe_hold_ticks, tb.engage_max.0, tb.engage_resume.0,
-                self.cfg.soc_cv_only, self.cfg.vbat_cv_only, self.cfg.ufcs_enable,
+                self.cfg.soc_cv_only, self.cfg.ufcs_enable,
                 self.cfg.vooc_enable, self.cfg.pps_enable, self.cfg.pps_55w_unlock,
                 u8::from(self.policy.pps_55w_unlockable), self.cfg.svooc_cv_enable,
                 u8::from(self.caps.has_ap_voocphy), self.cfg.bypass_force_buck,

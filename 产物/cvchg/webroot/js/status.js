@@ -177,6 +177,12 @@
     if (isBypass) {
       pushNotice("warn", "检测到系统旁路充电（PLC）已开启，强控节点与内核钩子已自动释放交还原厂；关闭旁路供电后自动恢复接管。");
     }
+    if (d.CTL_PHASE === "low_temp") {
+      pushNotice("warn", "当前电池温度过低（≤12.0°C），模块已释放强控交还原厂保护，回温至 15.0°C 以上自动恢复接管。");
+    }
+    if (d.CTL_PHASE === "drop_latched") {
+      pushNotice("warn", "本次充电会话连续掉 5V 达到重接管上限，已自动熔断交还原厂，物理拔线重插或冷却后恢复。");
+    }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = P.num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       pushNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
@@ -293,7 +299,7 @@
       : (d.CFG_NIGHT_THERMAL_ENABLE === "1" ? "·日" : "");
     U.setText("thermalTargetVal", (effTgt / 10).toFixed(1) + nightBadge);
     U.setText("thermalCeil", effCeil);
-    var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
+    var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "adsp_assist" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
     var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || P.num(d.THERMAL_PRED, 0) !== 0);
     U.setText("thermalPred", hasThermalPred ? (P.num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—");
     U.setText("effShutdownVal", P.formatEffShutdown(d));
@@ -687,9 +693,11 @@
       } else {
         var tfgC = (tfg.temp01 / 10).toFixed(1) + "°C";
         tfgPart = "T_FG " + tfgC;
-        tfgDetail = tfg.temp01 >= 720
-          ? "T_FG 主动防断保护中 (红线 80°C)"
-          : ("T_FG 采样 " + tfg.seq + " · 74–76°C 平滑防断");
+        tfgDetail = tfg.temp01 >= 785
+          ? "T_FG 硬底线保护中 (红线 80°C)"
+          : (tfg.temp01 >= 720
+            ? "T_FG 主动防断保护中 (红线 80°C)"
+            : ("T_FG 采样 " + tfg.seq + " · 72–78.5°C 阶梯防断 (80°C 红线)"));
       }
       U.renderKvTwoLine($("guardState"), tfgPart + " · 壳温" + shInfo2.short, tfgDetail);
     }

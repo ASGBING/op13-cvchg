@@ -2301,7 +2301,7 @@ fn sim_22_svooc_zoh_500ms_2000ms_and_kernel_safety_hard_stop() {
 fn sim_23_150w_ufcs_tfg_readonly_soft_derate_prevents_80c_cutoff() {
     // OnePlus 13 (PJZ110) + 150W UFCS (13636mA): simulates the real protection-board T_FG I²R spike
     // while batt_temp stays ~38-43°C. Read-only T_FG monitoring must smoothly pull back around
-    // 74-76°C so T_FG never hits OEM's 80.0°C TFG_VOTER 6-tick hard-disconnect cutoff.
+    // 72–78.5°C so T_FG never hits OEM's 80.0°C TFG_VOTER 6-tick hard-disconnect cutoff.
     let (_pol, mut cfg, _caps) = policy_and_config_for_model("PJZ110");
     cfg.ufcs_cap_max = 13_700;
     cfg.thermal_target = 480; // high batt_temp target so only T_FG protects the protection board
@@ -2675,7 +2675,6 @@ fn sim_31_pms110_ufcs_pr_full_table_ladder_and_boundaries() {
     //    even when user lowers SETPOINT to 4540mV (<= pps/ufcs no-ladder clamp 4550mV).
     let (pol, mut cfg_low_sp, _) = policy_and_config_for_model("PMS110");
     cfg_low_sp.setpoint = 4540;
-    cfg_low_sp.vbat_cv_only = 4540;
     cfg_low_sp.volt_max = 4545;
     cfg_low_sp.hard_red = 4550;
     cfg_low_sp.failsafe = 4555;

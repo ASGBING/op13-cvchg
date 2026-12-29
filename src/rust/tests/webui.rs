@@ -84,6 +84,10 @@ fn test_webui_end_to_end_all_commands() {
         let ibat = 8000 - i * 20;
         let note = if i == 100 {
             "CV_ONLY"
+        } else if i == 110 {
+            "LOW_TEMP_RELEASE"
+        } else if i == 120 {
+            "PPS_MOS_WD"
         } else {
             "adj=1 err=20 int=5"
         };
@@ -108,6 +112,7 @@ fn test_webui_end_to_end_all_commands() {
     assert_eq!(rc, 0);
     assert!(out.contains("ROWS=200\n"));
     assert!(out.contains("CV_ONLY_SOC=50\n"));
+    assert!(out.contains("PROTECT_HITS=2\n"), "{}", out);
     let body = out.split("---BEGIN---\n").nth(1).unwrap();
     assert_eq!(body.lines().count(), 160);
 

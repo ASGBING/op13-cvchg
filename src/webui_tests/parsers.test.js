@@ -119,9 +119,31 @@ test("parseCsvPoints and friendlyNote handle stock_tail, ADSP_RELEASE, target_ma
 
   assert.equal(P.friendlyNote("ADSP_RELEASE"), "ADSP 释放交还原厂");
   assert.equal(P.friendlyNote("TERMINATE_TAIL"), "满充收尾交还原厂");
+  assert.equal(P.friendlyNote("PPS_MOS_WD"), "PPS 看门狗释放");
   assert.equal(P.friendlyNote("stock_tail"), "原厂收尾续录");
   assert.equal(P.friendlyNote("adsp_assist ceil=8500"), "ADSP 温控上限 8500 mA");
+  assert.equal(P.friendlyNote("adj=1 err=15 int=10"), "升流调节 · 电压误差 15 mV");
+  assert.equal(P.friendlyNote("adj=-1 err=-5 int=0"), "降流调节 · 电压误差 -5 mV");
+  assert.equal(P.friendlyNote("adj=0 err=2 int=0"), "维持稳定 · 电压误差 2 mV");
   assert.equal(P.friendlyNote("adj=-2 err=15 int=10"), "每拍调整 -2% · 电压误差 15 mV");
+  assert.equal(C.PHASE_MAP.cv_only.text, "恒压调节");
+
+  // Dead backend config fields must not appear in frontend FORM_FIELDS or PID_KEYS
+  const formKeys = new Set(C.FORM_FIELDS.map((f) => f[0]));
+  for (const deadKey of ["KP", "KI", "KD", "RAMP_COARSE_BELOW_PCT", "VBAT_CV_ONLY"]) {
+    assert.equal(formKeys.has(deadKey), false, "dead field must be removed from FORM_FIELDS: " + deadKey);
+    assert.equal(Boolean(C.PID_KEYS[deadKey]), false, "dead field must be removed from PID_KEYS: " + deadKey);
+  }
+
+  // Log filters must capture CP_HEADROOM, HW_TRIP, and PPS_MOS_WD_GUARD
+  const logSample = [
+    "[12:00:00] TICK 1 phase=loop_enter",
+    "[12:00:01] CP_HEADROOM vbus=9860 >= 9850",
+    "[12:00:02] HW_TRIP spike=10500",
+    "[12:00:03] PPS_MOS_WD_GUARD zero ibat 2600ms"
+  ].join("\n");
+  assert.equal(P.filterLogLines(logSample, "events").filtered.length, 3);
+  assert.equal(P.filterLogLines(logSample, "warn").filtered.length, 3);
 });
 
 test("validateConfBeforeSave enforces cross-key safety invariants", () => {
@@ -340,6 +362,10 @@ test("Mode A1 validateConfBeforeSave, formatCmdError, and tuningCfgSig respect m
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", { UV_SUPPORTED: "1", UV_MIN_MV: "2500", UV_MAX_MV: "3100" }),
     "目标关机电压需在本机安全范围 2500–3100mV 内"
+  );
+  assert.equal(
+    P.formatCmdError({ code: 1 }, { CODE: "invalid_temp_bounds" }, "fallback", { POLICY_ENGAGE_MAX_TEMP: "485" }),
+    "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 48.5°C"
   );
   assert.equal(
     P.formatCmdError({ code: 1 }, { CODE: "uv_target_out_of_range" }, "fallback", {}),

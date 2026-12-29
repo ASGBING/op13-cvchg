@@ -4024,7 +4024,7 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
     assert!(!cv.hw_trip.is_armed());
 
     // 4. ControlEngine end-to-end: 20V immune, CP_HEADROOM step-down + 500ms fast poll,
-    //    and 2x HW_TRIP locks SOFT_CAP_LOCKED & persists ovp_cap_ma across BUS_DROP.
+    //    and 2x HW_TRIP persists derated ovp_cap_ma across BUS_DROP.
     let (base, env) = make_temp_env("cp_headroom_hw_trip");
     configure_mock_hw(&env, PKG110_HW);
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
@@ -4093,7 +4093,7 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
     );
     assert!(matches!(out_cp.hw.control, ControlOut::Active { bus_ma, .. } if bus_ma < 6000));
 
-    // Episode 1 & 2 HW_TRIP within 120s -> SOFT_CAP_LOCKED + persisted ovp_cap_ma
+    // Episode 1 & 2 HW_TRIP -> persists derated ovp_cap_ma into SessionMemory
     let _ = ctl.engine.step_tick(&mk_obs(6000, 4460, 11_000, 9750));
     let _ = ctl.engine.step_tick(&mk_obs(7000, 4460, 11_000, 10_990));
     let out_t1 = ctl.engine.step_tick(&mk_obs(8000, 3900, 0, 54));
@@ -6349,7 +6349,6 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
     cfg.night_thermal_enable = 1;
     cfg.night_thermal_target = 350;
     cfg.soc_cv_only = 85;
-    cfg.vbat_cv_only = 4560;
 
     let (mut eng, _) = ControlEngine::new(cfg, pol, caps, true);
     let _ = eng.init_session(&StartupObs {
@@ -6493,7 +6492,6 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
     cfg2.thermal_target = 400;
     cfg2.night_thermal_enable = 0;
     cfg2.soc_cv_only = 85;
-    cfg2.vbat_cv_only = 4560;
     let (mut eng2, _) = ControlEngine::new(cfg2, pol2, caps2, true);
     let _ = eng2.init_session(&StartupObs {
         now_ms: 1000,

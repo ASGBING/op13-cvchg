@@ -23,7 +23,6 @@ pub(crate) struct EffThresholds {
     pub(crate) stop: i64,
     pub(crate) volt_max: i64,
     pub(crate) hard_red: i64,
-    pub(crate) vbat_cv_only: i64,
     pub(crate) ladder_mv: i64,
 }
 
@@ -50,14 +49,12 @@ impl EffThresholds {
         let vmax = if self.volt_max - delta < sp { sp } else { self.volt_max - delta };
         let hred_raw = self.hard_red - delta;
         let hred = if hred_raw <= vmax { vmax + 1 } else { hred_raw };
-        let vcv = if self.vbat_cv_only > sp { sp } else { self.vbat_cv_only };
         Self {
             setpoint: sp,
             warn,
             stop,
             volt_max: vmax,
             hard_red: hred,
-            vbat_cv_only: vcv,
             ladder_mv: self.ladder_mv,
         }
     }
@@ -69,7 +66,7 @@ pub(crate) fn compute_eff_thresholds_full(
     ladder_available: bool,
     pps_no_ladder_clamp_mv: i64,
 ) -> EffThresholds {
-    let (sp, warn, stop, vmax, hred, vcv) = if chgtype == 8 {
+    let (sp, warn, stop, vmax, hred) = if chgtype == 8 {
         let mut sp = cfg.pps_setpoint.min(cfg.setpoint);
         if !ladder_available && sp > pps_no_ladder_clamp_mv {
             sp = pps_no_ladder_clamp_mv;
@@ -78,8 +75,7 @@ pub(crate) fn compute_eff_thresholds_full(
         let stop = (sp - 20).min(cfg.stop_zone).max(warn + 1);
         let vmax = (sp + 5).min(cfg.volt_max);
         let hred = (sp + 10).min(cfg.hard_red);
-        let vcv = cfg.vbat_cv_only.min(sp);
-        (sp, warn, stop, vmax, hred, vcv)
+        (sp, warn, stop, vmax, hred)
     } else {
         (
             cfg.setpoint,
@@ -87,7 +83,6 @@ pub(crate) fn compute_eff_thresholds_full(
             cfg.stop_zone,
             cfg.volt_max,
             cfg.hard_red,
-            cfg.vbat_cv_only,
         )
     };
 
@@ -104,7 +99,6 @@ pub(crate) fn compute_eff_thresholds_full(
         stop,
         volt_max: vmax,
         hard_red: hred,
-        vbat_cv_only: vcv,
         ladder_mv,
     }
 }

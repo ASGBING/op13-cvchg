@@ -156,6 +156,14 @@ test("index.html script tags match webroot/js/*.js 1-to-1 with unified cache-bus
     assert.equal(fs.existsSync(path.join(JS_DIR, m[1])), true, "missing script file: " + m[1]);
   }
   assert.equal(versions.size, 1, "all js/*.js script tags must share one ?v= version: " + [...versions]);
+  const [jsVer] = [...versions];
+  assert.ok(
+    INDEX_HTML.includes(`href="style.css?v=${jsVer}"`),
+    `style.css cache-buster must match js/*.js ?v=${jsVer}`
+  );
+  for (const deadId of ["inKp", "inKi", "inKd", "inRampPct", "inVbatCv"]) {
+    assert.equal(INDEX_HTML.includes(`id="${deadId}"`), false, `dead input #${deadId} must be removed from index.html`);
+  }
 
   const diskFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
   assert.deepEqual([...referencedFiles].sort(), diskFiles, "disk js/*.js must match index.html 1-to-1");
@@ -246,6 +254,27 @@ test("all 10 modules boot cleanly in index.html order and satisfy every cross-mo
   assert.equal(byId.get("phaseText").textContent, "ADSP 温控解限");
   assert.match(byId.get("timerResetDesc").textContent, /本机仅支持 UFCS/);
   assert.equal(win.CVCHG.tuning.isFormDirty(), false);
+
+  // Dynamic policy engageMaxTemp < 495 must sync input max & subtitle hints, and T_FG >= 785 shows hard floor
+  win.CVCHG.status.renderStatus({
+    RESULT: "ok",
+    MOD_VERSION: "v2.5.0",
+    CTL_PHASE: "cv_only",
+    POLICY_ENGAGE_MAX_TEMP: "485",
+    HOOK_LOADED: "1",
+    TFG_STAT: "1 786 12"
+  });
+  assert.equal(byId.get("phaseText").textContent, "恒压调节");
+  assert.equal(byId.get("inEngageMaxTemp").max, "48.5");
+  assert.equal(byId.get("inEngageResumeTemp").max, "48.4");
+  assert.match(byId.get("engageMaxTempSub").textContent, /48\.5/);
+  assert.match(byId.get("guardState").children[0].children[1].textContent, /硬底线/);
+
+  // Low-temp & drop-latched HoldStates must emit clear user notices
+  win.CVCHG.status.renderStatus({ RESULT: "ok", MOD_VERSION: "v2.5.0", CTL_PHASE: "low_temp", HOOK_LOADED: "1" });
+  assert.equal(byId.get("phaseText").textContent, "低温交还原厂");
+  win.CVCHG.status.renderStatus({ RESULT: "ok", MOD_VERSION: "v2.5.0", CTL_PHASE: "drop_latched", HOOK_LOADED: "1" });
+  assert.equal(byId.get("phaseText").textContent, "掉 5V 熔断");
 
   win.CVCHG.status.renderStatus({
     RESULT: "ok",
