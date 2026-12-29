@@ -966,6 +966,7 @@ static bool puc_entry_ok(u32 insn)
 	/* 只接受"函数入口风格"的首指令（AArch64 编码精确掩码）：
 	 *   paciasp 0xD503233F / pacibsp 0xD503237F
 	 *   bti c 0xD503245F / bti j 0xD503249F / bti jc 0xD50324DF
+	 *   str x30,[x18],#8 0xF800865E（CONFIG_SHADOW_CALL_STACK 运行期 alternative 替换）
 	 *   stp x29,x30,[sp,#-N]!  (insn & 0xFFC07FFF) == 0xA9807BFD
 	 *   sub sp,sp,#N           (insn & 0xFF8003FF) == 0xD10003FF  <- 必须 Rn=Rd=SP
 	 *   mov x29,sp             0x910003FD */
@@ -975,6 +976,7 @@ static bool puc_entry_ok(u32 insn)
 	case 0xD503245F:
 	case 0xD503249F:
 	case 0xD50324DF:
+	case 0xF800865Eu:
 	case 0x910003FD:
 		return true;
 	default:
@@ -1142,7 +1144,8 @@ static inline bool a64_is_branch(u32 w)
 
 static inline bool a64_is_pac_entry(u32 w)
 {
-	return w == 0xD503233Fu || w == 0xD503237Fu;
+	/* paciasp / pacibsp / SCS shadow-stack push (str x30, [x18], #8) */
+	return w == 0xD503233Fu || w == 0xD503237Fu || w == 0xF800865Eu;
 }
 
 /* 扫描函数前 24 条指令，收集持有 x0 参数的基址寄存器位图（x0 及 mov xR, x0 别名；
