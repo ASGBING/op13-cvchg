@@ -340,8 +340,8 @@ verify_rust_arch_invariants() {
     done
 
     while IFS= read -r -d '' f; do
-        case "$(basename "$f")" in
-            tests.rs|sim.rs|replay.rs) continue ;;
+        case "$f" in
+            */src/rust/tests.rs|*/src/rust/tests/*.rs|*/src/rust/control/sim.rs|*/src/rust/control/replay.rs) continue ;;
         esac
         hits="$(sed 's|//.*||' "$f" | grep -nE 'allow\([^)]*(too_many_arguments|dead_code)' || true)"
         if [ -n "$hits" ]; then
