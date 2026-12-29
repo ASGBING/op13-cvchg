@@ -2147,15 +2147,19 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
         "PJZ110" | "CPH2653" | "CPH2655" | "PKJ110" | "PKU110" => {
             (SocVendor::Qcom, 2u8, 4560, 4480, 15, 9100, 5000, 100, 510)
         }
-        "PKR110" => (SocVendor::Qcom, 2, 4560, 4480, 15, 9100, 3000, 100, 510),
+        "PKR110" | "PJX110" | "PYB110" => {
+            (SocVendor::Qcom, 2, 4560, 4480, 15, 9100, 3000, 100, 510)
+        }
+        "PLC110" => (SocVendor::Mtk, 2, 4560, 4480, 15, 9100, 5000, 100, 510),
         "PLF110" => (SocVendor::Mtk, 1, 4550, 4470, 15, 7300, 3000, 80, 510),
         "PLK110" | "RMX5010" | "RMX5200" => (SocVendor::Qcom, 2, 4560, 4480, 15, 10900, 5000, 120, 510),
         "PJD110" | "PHY110" => (SocVendor::Qcom, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
         "PHZ110" => (SocVendor::Mtk, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
-        "PKX110" => (SocVendor::Qcom, 1, 4550, 4480, 15, 7300, 5000, 80, 510),
+        "PKX110" | "RMX8899" => (SocVendor::Qcom, 1, 4550, 4480, 15, 7300, 5000, 80, 510),
         "PKG110" => (SocVendor::Qcom, 1, 4550, 4480, 15, 3000, 5000, 80, 510),
         "PKB110" => (SocVendor::Mtk, 1, 4500, 4480, 20, 4000, 5000, 80, 510),
         "PLG110" | "PMB110" => (SocVendor::Mtk, 1, 4550, 4480, 15, 7300, 5000, 80, 500),
+        "PMH110" | "PMX110" => (SocVendor::Mtk, 1, 4550, 4480, 15, 7300, 5000, 80, 510),
         "PMS110" => (SocVendor::Qcom, 1, 4560, 4550, 15, 9100, 5000, 100, 510),
         "RMX6688" => (SocVendor::Mtk, 1, 4550, 4480, 15, 9100, 5000, 100, 510),
         _ => return None,
@@ -2163,7 +2167,8 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
     let (soc, series, fv, pps_clamp, fs_delta, ufcs_cap, pps_cap, vooc_w, over_high) = spec;
     let pps_cp_max_ma = match m.as_str() {
         "PHZ110" => Some(3000),
-        "PLF110" | "PKX110" | "PKG110" | "PKB110" | "PLG110" | "PMS110" | "RMX6688" => Some(8000),
+        "PLF110" | "PKX110" | "PKG110" | "PKB110" | "PLG110" | "PMS110" | "RMX6688" | "PMB110"
+        | "PMH110" | "PMX110" | "RMX8899" => Some(8000),
         _ => Some(13700),
     };
     let pps_55w_unlockable = pps_cap < 5000
@@ -2174,7 +2179,7 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
     let warn = (sp - 60).max(4200);
     let stop = (sp - 30).max(warn + 1);
     let warm_target = (over_high - 5).min(MAX_SAFE_TEMP_01C);
-    let soccp_support = matches!(m.as_str(), "PLK110" | "RMX5200" | "PMS110");
+    let soccp_support = matches!(m.as_str(), "PLK110" | "RMX5200" | "PMS110" | "PYB110");
     Some(DevicePolicy {
         model: m,
         soc_vendor: soc,

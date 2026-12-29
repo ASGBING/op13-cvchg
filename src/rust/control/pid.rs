@@ -810,7 +810,10 @@ impl VoltageCvVoter {
             && inp.soc < 80
             && !self.dcir.high_r_mode
             && !inp.cool_mode;
+        let low_curr_undervolt_exempt =
+            inp.proto != FastProto::Pps && target <= 1200 && v_pred <= eff.setpoint - 30;
         let apply_lead_cap = !screen_on_open_cc
+            && !low_curr_undervolt_exempt
             && (inp.proto == FastProto::Pps
                 || vbat >= eff.warn - COARSE_NEAR_WARN_MARGIN_MV
                 || inp.soc >= COARSE_HIGH_SOC_THRESH);

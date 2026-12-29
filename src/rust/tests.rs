@@ -4080,7 +4080,7 @@ fn test_scheme_c_plus_issue2_pps_screen_on_shunt_and_zone2_transitions() {
 
     let mut ctl = Controller::new(env.clone());
     ctl.disarm_cleanup_for_test();
-    // Engage at SOC=84 with target ramped up to 4200, then cross SOC=86 while led_on=true at 4250mV
+    // Engage at SOC=84 with target ramped via real ticks, then cross SOC=86 while led_on=true at 4250mV
     let _ = ctl.engine.step_tick(&TickObs {
         now_ms: 1000,
         adapter_power: 55_000,
@@ -4098,7 +4098,8 @@ fn test_scheme_c_plus_issue2_pps_screen_on_shunt_and_zone2_transitions() {
         }),
         ..TickObs::default()
     });
-    ctl.engine.active_mut().unwrap().target = BusMa(4200);
+    let pre_target = ctl.engine.active().unwrap().target.0;
+    assert!(pre_target >= 2000);
     let _ = ctl.engine.step_tick(&TickObs {
         now_ms: 2000,
         adapter_power: 55_000,
@@ -4118,8 +4119,9 @@ fn test_scheme_c_plus_issue2_pps_screen_on_shunt_and_zone2_transitions() {
     });
     let a = ctl.engine.active().unwrap();
     assert!(
-        a.target.0 >= 4200,
-        "screen-on high-SOC at low vbat must never slash target to ibat=900, got {}",
+        a.target.0 >= pre_target,
+        "screen-on high-SOC at low vbat must never slash target to ibat=900 (was {}, got {})",
+        pre_target,
         a.target.0
     );
     let _ = fs::remove_dir_all(&base);
@@ -9372,8 +9374,7 @@ fn test_night_thermal_window_config_and_engine_smooth_switch() {
 
 #[test]
 fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
-    use crate::control::{ControlEngine, StartupObs, TickEvent, TickObs, VoteSource};
-    use crate::units::BusMa;
+    use crate::control::{ControlEngine, StartupObs, TickEvent, TickObs};
 
     let (tbase, tenv) = make_temp_env("thermal_anchor_recover");
     let caps = PlatformCaps::probe(&tenv);
@@ -9456,31 +9457,29 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
         eng.session.thermal.ith_cur
     );
 
-    // 3. Simulate thermal smoothly pulling charging down to floor (`910mA`) and vbat settling to 4380mV
+    // 3. Drive real night-thermal derate via external TickObs (ZERO active_mut() tampering!)
     let mut now = 4000u64;
-    for i in 0..20i64 {
-        let v = (4555 - i * 9).max(4380);
-        let ib = (2700 - i * 95).max(910);
+    for i in 0..45i64 {
+        let v = (4555 - i * 4).max(4380);
+        let ib = (2700 - i * 45).max(910);
         let _ = eng.step_tick(&TickObs {
             now_ms: now,
             usb_online: Some(true),
             adapter_power: 100_000,
             cpa_power: 100_000,
             cvchg_loaded: true,
-            batt: Some(mk_batt(87, v, ib, 372)),
+            batt: Some(mk_batt(87, v, ib, 390)),
             night_active: true,
             ..TickObs::default()
         });
         now += 1000;
     }
-    eng.session.thermal.ith_cur = 910;
-    eng.active_mut().unwrap().target = BusMa(910);
-    eng.active_mut().unwrap().last_win_voter = Some(VoteSource::Thermal);
+    let ith_night_low = eng.session.thermal.ith_cur;
+    let tgt_night_low = eng.active().unwrap().target.0;
+    assert!(ith_night_low < 1500 && tgt_night_low < 1500, "night thermal must derate below 1500mA: ith={} tgt={}", ith_night_low, tgt_night_low);
 
     // 4. Discharging edge tick preserves `last_target`; then night -> day (`35.0°C -> 49.5°C`)
-    //    recovers both thermal ceiling and continuous VoltageCvVoter smoothly above 910mA at SOC=87%
-    //    WITHOUT any special `pending_thermal_recover` / `THERMAL_RECOVER` unlock patch!
-    eng.session.thermal.last_target = Some(350);
+    //    recovers both thermal ceiling and continuous VoltageCvVoter smoothly at SOC=87%!
     now += 1000;
     let mut dis_batt = mk_batt(87, 4380, 0, 372);
     dis_batt.discharging = true;
@@ -9507,15 +9506,18 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
             adapter_power: 100_000,
             cpa_power: 100_000,
             cvchg_loaded: true,
-            batt: Some(mk_batt(87, 4380 + (i as i64), 910 + (i as i64) * 30, 372)),
+            batt: Some(mk_batt(87, 4380 + (i as i64), tgt_night_low + (i as i64) * 30, 372)),
             night_active: false,
             ..TickObs::default()
         });
     }
     assert!(
-        eng.session.thermal.ith_cur > 910 && eng.active().unwrap().target.0 > 910,
-        "expected continuous night->day recovery >910mA at SOC=87%, got ith={} target={}",
+        eng.session.thermal.ith_cur > ith_night_low + 100
+            && eng.active().unwrap().target.0 > tgt_night_low,
+        "expected continuous night->day recovery at SOC=87%, got ith {}->{} target {}->{}",
+        ith_night_low,
         eng.session.thermal.ith_cur,
+        tgt_night_low,
         eng.active().unwrap().target.0
     );
 
@@ -9551,8 +9553,7 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
         night_active: false,
         ..TickObs::default()
     });
-    eng2.session.thermal.ith_cur = 2600;
-    eng2.active_mut().unwrap().target = BusMa(2600);
+    let ith2_before = eng2.session.thermal.ith_cur;
     let o_dip = eng2.step_tick(&TickObs {
         now_ms: 3000,
         usb_online: Some(true),
@@ -9564,7 +9565,7 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
         ..TickObs::default()
     });
     assert_eq!(
-        eng2.session.thermal.ith_cur, 2600,
+        eng2.session.thermal.ith_cur, ith2_before,
         "steady CV screen-off dip must not ratchet ith_cur down"
     );
     assert!(
@@ -9597,57 +9598,63 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
         warm_stat: None,
         svooc_stat: None,
     });
+    let mut t3 = 2000u64;
+    for i in 0..45i64 {
+        let _ = eng3.step_tick(&TickObs {
+            now_ms: t3,
+            usb_online: Some(true),
+            adapter_power: 100_000,
+            cpa_power: 100_000,
+            cvchg_loaded: true,
+            batt: Some(mk_batt(88, 4560 - i.min(30), 1500 - (i * 12).min(590), 385)),
+            night_active: true,
+            ..TickObs::default()
+        });
+        t3 += 1000;
+    }
+    let ith3_low = eng3.session.thermal.ith_cur;
+    let tgt3_low = eng3.active().unwrap().target.0;
+    assert!(ith3_low < 1500, "night thermal must derate naturally: {}", ith3_low);
     let _ = eng3.step_tick(&TickObs {
-        now_ms: 2000,
+        now_ms: t3,
         usb_online: Some(true),
         adapter_power: 100_000,
         cpa_power: 100_000,
         cvchg_loaded: true,
-        batt: Some(mk_batt(88, 4560, 910, 360)),
-        night_active: true,
-        ..TickObs::default()
-    });
-    eng3.session.thermal.ith_cur = 910;
-    eng3.active_mut().unwrap().target = BusMa(910);
-    eng3.active_mut().unwrap().last_win_voter = Some(VoteSource::Thermal);
-    let _ = eng3.step_tick(&TickObs {
-        now_ms: 3000,
-        usb_online: Some(true),
-        adapter_power: 100_000,
-        cpa_power: 100_000,
-        cvchg_loaded: true,
-        batt: Some(mk_batt(88, 4530, 910, 360)),
+        batt: Some(mk_batt(88, 4530, tgt3_low, 360)),
         night_active: false,
         ..TickObs::default()
     });
+    t3 += 1000;
     let _ = eng3.step_tick(&TickObs {
-        now_ms: 4000,
+        now_ms: t3,
         usb_online: Some(true),
         adapter_power: 100_000,
         cpa_power: 100_000,
         cvchg_loaded: true,
-        batt: Some(mk_batt(88, 4420, 910, 360)),
+        batt: Some(mk_batt(88, 4420, tgt3_low, 360)),
         night_active: false,
         ..TickObs::default()
     });
     let ith_before = eng3.session.thermal.ith_cur;
     for i in 1..=20u64 {
         let _ = eng3.step_tick(&TickObs {
-            now_ms: 4000 + i * 1500,
+            now_ms: t3 + i * 1500,
             usb_online: Some(true),
             adapter_power: 100_000,
             cpa_power: 100_000,
             cvchg_loaded: true,
-            batt: Some(mk_batt(88, 4425 + (i as i64) % 5, 910 + (i as i64) * 10, 360 + (i / 5) as i64)),
+            batt: Some(mk_batt(88, 4425 + (i as i64) % 5, tgt3_low + (i as i64) * 10, 360 + (i / 5) as i64)),
             night_active: false,
             ..TickObs::default()
         });
     }
     assert!(
-        eng3.session.thermal.ith_cur > ith_before + 100 && eng3.active().unwrap().target.0 > 910,
-        "expected recovery even with gentle slope60 > 0 well below target: ith {} -> {}, target {}",
+        eng3.session.thermal.ith_cur > ith_before + 100 && eng3.active().unwrap().target.0 > tgt3_low,
+        "expected recovery even with gentle slope60 > 0 well below target: ith {} -> {}, target {} -> {}",
         ith_before,
         eng3.session.thermal.ith_cur,
+        tgt3_low,
         eng3.active().unwrap().target.0
     );
 

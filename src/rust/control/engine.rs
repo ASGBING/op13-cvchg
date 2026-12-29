@@ -2339,12 +2339,16 @@ impl ControlEngine {
                 a.zero_ibat_hits = 0;
             }
             // QCOM coprocessor PPS 3000ms MOS watchdog guard (SOC_VENDOR == Qcom, zero model hardcoding)
-            let pps_wd = if self.policy.soc_vendor == SocVendor::Qcom
+            let has_coproc_pps = self.policy.soc_vendor == SocVendor::Qcom
+                && (self.policy.soccp_support || self.caps.ap_voocphy_known_adsp);
+            let zero_chg_curr =
+                (!self.batt.discharging && self.batt.ibat_ma <= 50)
+                    || (!self.batt.led_on && self.batt.discharging && self.batt.ibat_ma <= 350);
+            let pps_wd = if has_coproc_pps
                 && a.proto == FastProto::Pps
                 && v_high
                 && a.saw_high_v
-                && !self.batt.discharging
-                && self.batt.ibat_ma <= 50
+                && zero_chg_curr
                 && self.batt.ui_soc < 98
             {
                 if a.pps_zero_ibat_since_ms == 0 {

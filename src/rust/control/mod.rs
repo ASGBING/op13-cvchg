@@ -10,6 +10,8 @@ pub mod pacer;
 pub mod pid;
 pub mod proto;
 #[cfg(test)]
+pub(crate) mod oem_plant;
+#[cfg(test)]
 mod replay;
 #[cfg(test)]
 mod sim;
