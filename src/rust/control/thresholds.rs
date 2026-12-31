@@ -886,10 +886,12 @@ pub(crate) enum TrPollBreak {
 }
 
 /// Strongly typed per-frame input for `TimerResetPollTracker::step`.
+/// `wired_online: None` represents a transient `fetch_valid_batt()` failure (advances unplug /
+/// continuous-offline timeout checks without falsely counting a hardware `1 -> 0` drop edge).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TrPollObs {
     pub(crate) usb_online: Option<bool>,
-    pub(crate) wired_online: i64,
+    pub(crate) wired_online: Option<i64>,
     pub(crate) charge_type: i64,
     pub(crate) check_fallback_proto: bool,
     pub(crate) now_ms: u64,
@@ -926,59 +928,65 @@ impl TimerResetPollTracker {
     }
 
     pub(crate) fn step(&mut self, obs: TrPollObs) -> TrPollBreak {
-        if obs.wired_online == 0 {
-            self.fallback_since_ms = None;
-            if self.prev_wired_online != Some(0) {
-                self.drop_edges = self.drop_edges.saturating_add(1);
-            }
-            self.prev_wired_online = Some(0);
+        match obs.wired_online {
+            None | Some(0) => {
+                self.fallback_since_ms = None;
+                let observed_zero = obs.wired_online == Some(0);
+                if observed_zero {
+                    if self.prev_wired_online != Some(0) {
+                        self.drop_edges = self.drop_edges.saturating_add(1);
+                    }
+                    self.prev_wired_online = Some(0);
+                }
 
-            match obs.usb_online {
-                Some(false) => {
-                    self.unplug_hits = self.unplug_hits.saturating_add(1);
-                    self.missing_usb_offline_hits = 0;
-                    if self.unplug_hits >= 2 {
-                        return TrPollBreak::Unplug;
+                match obs.usb_online {
+                    Some(false) => {
+                        self.unplug_hits = self.unplug_hits.saturating_add(1);
+                        self.missing_usb_offline_hits = 0;
+                        if self.unplug_hits >= 2 {
+                            return TrPollBreak::Unplug;
+                        }
+                    }
+                    None => {
+                        self.missing_usb_offline_hits =
+                            self.missing_usb_offline_hits.saturating_add(1);
+                        self.unplug_hits = 0;
+                        if self.missing_usb_offline_hits >= 3 {
+                            return TrPollBreak::Unplug;
+                        }
+                    }
+                    Some(true) => {
+                        self.unplug_hits = 0;
+                        self.missing_usb_offline_hits = 0;
                     }
                 }
-                None => {
-                    self.missing_usb_offline_hits =
-                        self.missing_usb_offline_hits.saturating_add(1);
-                    self.unplug_hits = 0;
-                    if self.missing_usb_offline_hits >= 3 {
-                        return TrPollBreak::Unplug;
+
+                if observed_zero && self.drop_edges >= Self::HICCUP_EDGES {
+                    return TrPollBreak::Hiccup;
+                }
+                let since = *self.offline_since_ms.get_or_insert(obs.now_ms);
+                if obs.now_ms.saturating_sub(since) >= Self::CONTINUOUS_OFFLINE_MS {
+                    return TrPollBreak::Hiccup;
+                }
+                TrPollBreak::Continue
+            }
+            Some(onl) => {
+                self.prev_wired_online = Some(onl);
+                self.offline_since_ms = None;
+                self.unplug_hits = 0;
+                self.missing_usb_offline_hits = 0;
+
+                if obs.check_fallback_proto && matches!(obs.charge_type, 6 | 11 | 12) {
+                    let since = *self.fallback_since_ms.get_or_insert(obs.now_ms);
+                    if obs.now_ms.saturating_sub(since) >= Self::FALLBACK_DEBOUNCE_MS {
+                        return TrPollBreak::FallbackProto;
                     }
+                } else {
+                    self.fallback_since_ms = None;
                 }
-                Some(true) => {
-                    self.unplug_hits = 0;
-                    self.missing_usb_offline_hits = 0;
-                }
+                TrPollBreak::Continue
             }
-
-            if self.drop_edges >= Self::HICCUP_EDGES {
-                return TrPollBreak::Hiccup;
-            }
-            let since = *self.offline_since_ms.get_or_insert(obs.now_ms);
-            if obs.now_ms.saturating_sub(since) >= Self::CONTINUOUS_OFFLINE_MS {
-                return TrPollBreak::Hiccup;
-            }
-            return TrPollBreak::Continue;
         }
-
-        self.prev_wired_online = Some(obs.wired_online);
-        self.offline_since_ms = None;
-        self.unplug_hits = 0;
-        self.missing_usb_offline_hits = 0;
-
-        if obs.check_fallback_proto && matches!(obs.charge_type, 6 | 11 | 12) {
-            let since = *self.fallback_since_ms.get_or_insert(obs.now_ms);
-            if obs.now_ms.saturating_sub(since) >= Self::FALLBACK_DEBOUNCE_MS {
-                return TrPollBreak::FallbackProto;
-            }
-        } else {
-            self.fallback_since_ms = None;
-        }
-        TrPollBreak::Continue
     }
 }
 

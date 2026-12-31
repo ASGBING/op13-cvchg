@@ -1350,7 +1350,7 @@ impl Controller {
                     latest_batt = Some(b);
                     let brk = poll_tracker.step(TrPollObs {
                         usb_online: usb_onl,
-                        wired_online: onl,
+                        wired_online: Some(onl),
                         charge_type: ct,
                         check_fallback_proto: true,
                         now_ms: now,
@@ -1376,7 +1376,7 @@ impl Controller {
                 } else {
                     let brk = poll_tracker.step(TrPollObs {
                         usb_online: usb_onl,
-                        wired_online: 0,
+                        wired_online: None,
                         charge_type: 0,
                         check_fallback_proto: false,
                         now_ms: now,
@@ -1430,7 +1430,7 @@ impl Controller {
                 latest_batt = Some(b);
                 if poll_tracker.step(TrPollObs {
                     usb_online: usb_onl,
-                    wired_online: b.wired_online,
+                    wired_online: Some(b.wired_online),
                     charge_type: b.charge_type,
                     check_fallback_proto: false,
                     now_ms: now,
@@ -1444,7 +1444,7 @@ impl Controller {
                 }
             } else if poll_tracker.step(TrPollObs {
                 usb_online: usb_onl,
-                wired_online: 0,
+                wired_online: None,
                 charge_type: 0,
                 check_fallback_proto: false,
                 now_ms: now,
@@ -1490,7 +1490,7 @@ impl Controller {
                 latest_batt = Some(b);
                 let brk = poll_tracker.step(TrPollObs {
                     usb_online: usb_onl,
-                    wired_online: onl,
+                    wired_online: Some(onl),
                     charge_type: ct,
                     check_fallback_proto: true,
                     now_ms: now,
@@ -1523,7 +1523,7 @@ impl Controller {
                 }
             } else if poll_tracker.step(TrPollObs {
                 usb_online: usb_onl,
-                wired_online: 0,
+                wired_online: None,
                 charge_type: 0,
                 check_fallback_proto: false,
                 now_ms: now,

@@ -890,26 +890,8 @@ impl VoltageCvVoter {
             && lead_headroom != Some(0);
 
         if can_raise {
-            if g.stale {
-                let mut step = fine_step;
-                if let Some(lh) = lead_headroom {
-                    step = step.min(lh);
-                }
-                if step >= fine_step || (step > 0 && target < min_reg) {
-                    let mut next = target.saturating_add(step).max(min_reg);
-                    if let Some(sc) = self.ov_soft_cap {
-                        next = next.min(sc.0.max(target));
-                    }
-                    if next > target {
-                        self.last_raise_ms = now;
-                        self.last_stale_probe_ms = now;
-                        self.stale_probe_steps = self.stale_probe_steps.saturating_add(1);
-                        if !self.pps_floor.armed || inp.ibat_ibus.0 - next <= 100 {
-                            self.pps_floor.clear();
-                        }
-                        return (BusMa(next), 1, true, false, false);
-                    }
-                }
+            let step_plan = if g.stale {
+                Some((fine_step, true))
             } else {
                 let dv_room = (eff.setpoint - eff_dv_dead) - v_pred;
                 let deep_cc = inp.cfg.ramp_coarse_ma > 0
@@ -935,8 +917,17 @@ impl VoltageCvVoter {
                         150.max(fine_step)
                     };
                     (g.fresh, 1500, (dv_room * 25 / 100).clamp(4, 12), cap_s)
-                } else if v_pred >= eff.warn || self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
-                    let cap_s = if self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
+                } else if v_pred >= eff.warn
+                    || self.dcir.high_r_mode
+                    || inp.cool_mode
+                    || vbus_near_warn
+                    || g.slow_mode
+                {
+                    let cap_s = if self.dcir.high_r_mode
+                        || inp.cool_mode
+                        || vbus_near_warn
+                        || g.slow_mode
+                    {
                         HIGH_R_COARSE_CAP_MA
                     } else {
                         250
@@ -950,22 +941,34 @@ impl VoltageCvVoter {
                     || now.saturating_sub(self.last_raise_ms) >= min_interval_ms;
 
                 if fresh_ok && interval_ok {
-                    let mut step = ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step.max(fine_step));
-                    if let Some(lh) = lead_headroom {
-                        step = step.min(lh);
+                    Some((
+                        ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step.max(fine_step)),
+                        false,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((mut step, is_stale_probe)) = step_plan {
+                if let Some(lh) = lead_headroom {
+                    step = step.min(lh);
+                }
+                if step >= fine_step || (step > 0 && target < min_reg) {
+                    let mut next = target.saturating_add(step).max(min_reg);
+                    if let Some(sc) = self.ov_soft_cap {
+                        next = next.min(sc.0.max(target));
                     }
-                    if step >= fine_step || (step > 0 && target < min_reg) {
-                        let mut next = target.saturating_add(step).max(min_reg);
-                        if let Some(sc) = self.ov_soft_cap {
-                            next = next.min(sc.0.max(target));
+                    if next > target {
+                        self.last_raise_ms = now;
+                        if is_stale_probe {
+                            self.last_stale_probe_ms = now;
+                            self.stale_probe_steps = self.stale_probe_steps.saturating_add(1);
                         }
-                        if next > target {
-                            self.last_raise_ms = now;
-                            if !self.pps_floor.armed || inp.ibat_ibus.0 - next <= 100 {
-                                self.pps_floor.clear();
-                            }
-                            return (BusMa(next), 1, true, false, false);
+                        if !self.pps_floor.armed || inp.ibat_ibus.0 - next <= 100 {
+                            self.pps_floor.clear();
                         }
+                        return (BusMa(next), 1, true, false, false);
                     }
                 }
             }

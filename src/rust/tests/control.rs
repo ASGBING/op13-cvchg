@@ -3702,7 +3702,7 @@ fn test_shell_temp_default_gate_hysteresis_ufcs_and_svooc() {
 
 #[test]
 fn test_timer_reset_poll_debounce_and_plk110_burst_rejection() {
-    let mk_o = |usb: Option<bool>, wired: i64, ct: i64, check_fb: bool, now_ms: u64| TrPollObs {
+    let mk_o = |usb: Option<bool>, wired: Option<i64>, ct: i64, check_fb: bool, now_ms: u64| TrPollObs {
         usb_online: usb,
         wired_online: wired,
         charge_type: ct,
@@ -3714,44 +3714,51 @@ fn test_timer_reset_poll_debounce_and_plk110_burst_rejection() {
     let mut tr = TimerResetPollTracker::new(1);
     for i in 0..6u64 {
         assert_eq!(
-            tr.step(mk_o(Some(true), 0, 0, true, 1_000 + i * TR_POLL_STEP_MS)),
+            tr.step(mk_o(Some(true), Some(0), 0, true, 1_000 + i * TR_POLL_STEP_MS)),
             TrPollBreak::Continue
         );
     }
-    assert_eq!(tr.step(mk_o(Some(true), 1, 4, true, 2_500)), TrPollBreak::Continue);
-    // 1b. Second independent 1->0 drop edge (PJZ110 TR#3 hiccup) immediately returns Hiccup
+    assert_eq!(tr.step(mk_o(Some(true), Some(1), 4, true, 2_500)), TrPollBreak::Continue);
+    // 1a-bis. Transient fetch_valid_batt() == None (wired_online: None) with usb_online=Some(true)
+    //         after 1 real drop edge MUST NOT falsely add a 2nd drop edge and trigger Hiccup!
+    assert_eq!(tr.step(mk_o(Some(true), None, 0, false, 2_750)), TrPollBreak::Continue);
+    assert_eq!(tr.step(mk_o(Some(true), Some(1), 4, true, 3_000)), TrPollBreak::Continue);
+    // 1b. Second independent real 1->0 drop edge (PJZ110 TR#3 hiccup) immediately returns Hiccup
     //     so VOOC_DISABLE=1 / UFCS_DISABLE=1 is released before kernel state_keep switches!
-    assert_eq!(tr.step(mk_o(Some(true), 0, 0, true, 3_000)), TrPollBreak::Hiccup);
+    assert_eq!(tr.step(mk_o(Some(true), Some(0), 0, true, 3_250)), TrPollBreak::Hiccup);
 
-    // 1c. Continuous wired_online=0 >= 3000ms (even with usb_online=Some(true)) breaks as Hiccup
+    // 1c. Continuous wired_online=0 (or continuous fetch failure None) >= 3000ms breaks as Hiccup
     let mut tr_stuck = TimerResetPollTracker::new(1);
-    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 1_000)), TrPollBreak::Continue);
-    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 3_750)), TrPollBreak::Continue);
-    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 4_000)), TrPollBreak::Hiccup);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), Some(0), 0, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), Some(0), 0, true, 3_750)), TrPollBreak::Continue);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), Some(0), 0, true, 4_000)), TrPollBreak::Hiccup);
+    let mut tr_none_stuck = TimerResetPollTracker::new(1);
+    assert_eq!(tr_none_stuck.step(mk_o(Some(true), None, 0, false, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_none_stuck.step(mk_o(Some(true), None, 0, false, 4_000)), TrPollBreak::Hiccup);
 
-    // 1d. True unplug (usb_online=Some(false) && wired_online=0) breaks on 2nd poll;
+    // 1d. True unplug (usb_online=Some(false) && wired_online=0/None) breaks on 2nd poll;
     //     missing usb_online breaks on 3rd poll.
     let mut tr_unp = TimerResetPollTracker::new(1);
-    assert_eq!(tr_unp.step(mk_o(Some(false), 0, 0, true, 1_000)), TrPollBreak::Continue);
-    assert_eq!(tr_unp.step(mk_o(Some(false), 0, 0, true, 1_250)), TrPollBreak::Unplug);
+    assert_eq!(tr_unp.step(mk_o(Some(false), None, 0, false, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_unp.step(mk_o(Some(false), None, 0, false, 1_250)), TrPollBreak::Unplug);
     let mut tr_none = TimerResetPollTracker::new(1);
-    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_000)), TrPollBreak::Continue);
-    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_250)), TrPollBreak::Continue);
-    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_500)), TrPollBreak::Unplug);
+    assert_eq!(tr_none.step(mk_o(None, Some(0), 0, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_none.step(mk_o(None, Some(0), 0, true, 1_250)), TrPollBreak::Continue);
+    assert_eq!(tr_none.step(mk_o(None, Some(0), 0, true, 1_500)), TrPollBreak::Unplug);
 
     // 1e. Stable QC/PD (6/11/12) debounced for 1250ms: brief PD->UFCS C-to-C transition (<1.25s)
     //     does NOT break, while sustained QC2 (ct=11) breaks cleanly at >=1250ms; DCP(4) never breaks.
     let mut tr_fb = TimerResetPollTracker::new(1);
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 6, true, 1_000)), TrPollBreak::Continue);
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 6, true, 2_000)), TrPollBreak::Continue);
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 4, true, 2_250)), TrPollBreak::Continue); // reset
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 3_000)), TrPollBreak::Continue);
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 4_000)), TrPollBreak::Continue);
-    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 4_250)), TrPollBreak::FallbackProto);
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 6, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 6, true, 2_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 4, true, 2_250)), TrPollBreak::Continue); // reset
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 11, true, 3_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 11, true, 4_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), Some(1), 11, true, 4_250)), TrPollBreak::FallbackProto);
     // Stage 2 (check_fallback_proto=false) never breaks on PD/QC
     let mut tr_s2 = TimerResetPollTracker::new(1);
-    assert_eq!(tr_s2.step(mk_o(Some(true), 1, 6, false, 1_000)), TrPollBreak::Continue);
-    assert_eq!(tr_s2.step(mk_o(Some(true), 1, 6, false, 5_000)), TrPollBreak::Continue);
+    assert_eq!(tr_s2.step(mk_o(Some(true), Some(1), 6, false, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_s2.step(mk_o(Some(true), Some(1), 6, false, 5_000)), TrPollBreak::Continue);
 
     // 2. PLK110 120W replay pattern: 15s burst at 10.75A followed by 8.85A plateau must NOT trigger throttle
     let mut pt = SustainedPeakTracker::default();
