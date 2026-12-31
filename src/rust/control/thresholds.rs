@@ -1084,6 +1084,47 @@ impl TrVerify {
     }
 }
 
+/// Unified observation-frame deduplication & pacing gate shared by CV downward regulation,
+/// overvoltage cuts (`EMERG`/`HARD_RED`), `FAILSAFE` hit counting, and full-charge termination.
+/// Guarantees that a single frozen fuel-gauge frame never triggers rapid multi-cutting or false
+/// hit inflation, while still permitting immediate action on severity escalation or after a
+/// bounded safety fallback timeout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SampleGate {
+    pub(crate) last_seq: u64,
+    pub(crate) last_act_ms: u64,
+}
+
+impl SampleGate {
+    pub(crate) fn reset(&mut self) {
+        self.last_seq = 0;
+        self.last_act_ms = 0;
+    }
+
+    pub(crate) const fn allow(
+        &self,
+        seq: u64,
+        now_ms: u64,
+        min_fresh_ms: u64,
+        stale_fallback_ms: u64,
+        first_or_escalated: bool,
+    ) -> bool {
+        if self.last_act_ms == 0 || first_or_escalated {
+            return true;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_act_ms);
+        if seq != self.last_seq && elapsed >= min_fresh_ms {
+            return true;
+        }
+        stale_fallback_ms > 0 && elapsed >= stale_fallback_ms
+    }
+
+    pub(crate) fn mark(&mut self, seq: u64, now_ms: u64) {
+        self.last_seq = seq;
+        self.last_act_ms = now_ms;
+    }
+}
+
 /// Outcome of dual-condition gentle full-charge termination evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FullTermOutcome {
@@ -1102,7 +1143,7 @@ pub(crate) struct FullTermSample {
     pub(crate) discharging: bool,
     pub(crate) vbat: CellMv,
     pub(crate) ibat_ibus: BusMa,
-    pub(crate) gauge_fresh: bool,
+    pub(crate) sample_seq: u64,
     pub(crate) tail_max_ibus_ma: i64,
     pub(crate) now_ms: u64,
 }
@@ -1110,7 +1151,7 @@ pub(crate) struct FullTermSample {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FullTermTracker {
     pub(crate) primary_hits: i64,
-    pub(crate) last_primary_hit_ms: u64,
+    pub(crate) primary_gate: SampleGate,
     pub(crate) tail_since_ms: u64,
 }
 
@@ -1131,24 +1172,26 @@ impl FullTermTracker {
         s: FullTermSample,
     ) -> FullTermOutcome {
         // 1. Primary termination (Scheme A: unified 11V bus-equivalent current `ibat_ibus <= cfg.term_curr`),
-        //    deduplicated across fresh fuel-gauge frames (or full `gauge_rate` cadence for flat steady
-        //    readings) so 200ms CV ticks cannot fire `TERM_COUNT=3` in 0.4s on a single 1s stale sample.
+        //    deduplicated via `SampleGate` across distinct fuel-gauge frames (or full `gauge_rate` cadence
+        //    for flat steady trickle readings) so 200ms CV ticks cannot fire `TERM_COUNT=3` on one 1s frame.
         if s.ui_soc >= cfg.term_soc && !s.discharging && s.ibat_ibus.0 <= cfg.term_curr {
             let stale_step_ms = (cfg.gauge_rate as u64).saturating_sub(100).max(800);
-            let step_ms = s.now_ms.saturating_sub(self.last_primary_hit_ms);
-            let count_this_tick = self.primary_hits == 0
-                || (s.gauge_fresh && step_ms >= Self::PRIMARY_FRESH_MIN_STEP_MS)
-                || step_ms >= stale_step_ms;
-            if count_this_tick {
+            if self.primary_gate.allow(
+                s.sample_seq,
+                s.now_ms,
+                Self::PRIMARY_FRESH_MIN_STEP_MS,
+                stale_step_ms,
+                self.primary_hits == 0,
+            ) {
                 self.primary_hits += 1;
-                self.last_primary_hit_ms = s.now_ms;
+                self.primary_gate.mark(s.sample_seq, s.now_ms);
                 if self.primary_hits >= cfg.term_count {
                     return FullTermOutcome::Primary;
                 }
             }
         } else {
             self.primary_hits = 0;
-            self.last_primary_hit_ms = 0;
+            self.primary_gate.reset();
         }
 
         // 2. Fallback anti-hang tail handover to stock 5V Buck trickle

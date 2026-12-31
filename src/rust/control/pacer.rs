@@ -31,9 +31,11 @@ pub(crate) const VOOC_TYPE3_CURR_TABLE: &[i64] = &[
     5500, 6000, 6300, 6500, 7000, 7500, 8000, 8500, 9000, 9500, 10000,
 ];
 
-/// Non-ADSP SVOOC 100 mA truncation cliff hysteresis margin (mA) and max consecutive hold ticks.
+/// Non-ADSP SVOOC 100 mA truncation cliff hysteresis margin (mA) and time-bounded hold window (ms).
+/// Using wall-clock duration (`1200 ms`) instead of raw `commit()` tick count rides through a full
+/// `1000 ms` frozen gauge frame at `500 ms` polling without coupling `ActuatorPacer` to `GaugeTracker`.
 const SVOOC_CLIFF_MARGIN_MA: i64 = 25;
-const SVOOC_CLIFF_MAX_HOLD_TICKS: u8 = 2;
+const SVOOC_CLIFF_MAX_HOLD_MS: u64 = 1200;
 
 /// Select the binary-verified `VOOC_CURR` threshold table from runtime DT `oplus,vooc_curr_table_type`
 /// with topology fallback (`1S -> type 3`, `2S -> type 2`). Zero model-name hardcoding.
@@ -220,7 +222,7 @@ pub(crate) struct ActuatorPacer {
     committed_ma: Option<i64>,
     last_write_ms: Option<u64>,
     writes_done: u32,
-    cliff_hold_ticks: u8,
+    cliff_hold_since_ms: Option<u64>,
 }
 
 impl ActuatorPacer {
@@ -230,7 +232,7 @@ impl ActuatorPacer {
             committed_ma: None,
             last_write_ms: None,
             writes_done: 0,
-            cliff_hold_ticks: 0,
+            cliff_hold_since_ms: None,
         }
     }
 
@@ -245,7 +247,7 @@ impl ActuatorPacer {
     /// Clear pacing dwell & cliff state (e.g. immediately after `TIMER_RESET`) so next target writes at once.
     pub(crate) fn reset_timing(&mut self) {
         self.last_write_ms = None;
-        self.cliff_hold_ticks = 0;
+        self.cliff_hold_since_ms = None;
     }
 
     /// Quantize and pace `inp.raw_ma`, updating internal committed command state.
@@ -255,6 +257,7 @@ impl ActuatorPacer {
             .quantize(inp.raw_ma, inp.in_cv_zone, inp.hard_cap_ma);
 
         // 1. Cap-bounded boundary cliff hysteresis for Non-ADSP 100 mA SVOOC (`598 -> 500 mA` fix).
+        //    Time-bounded (`1200 ms`) so 500 ms polling on a 1000 ms frozen frame cannot exhaust hold early.
         //    Never fires on urgent cuts and never allows committed_ma > hard_cap_ma.
         if matches!(self.profile, ActuatorProfile::NonAdspSvooc) {
             if let Some(prev) = self.committed_ma {
@@ -265,15 +268,19 @@ impl ActuatorPacer {
                     && inp.raw_ma < prev
                     && (prev - inp.raw_ma) <= SVOOC_CLIFF_MARGIN_MA
                     && cap_ok;
-                if near_cliff && self.cliff_hold_ticks < SVOOC_CLIFF_MAX_HOLD_TICKS {
-                    self.cliff_hold_ticks = self.cliff_hold_ticks.saturating_add(1);
-                    q = prev;
+                if near_cliff {
+                    let since = *self.cliff_hold_since_ms.get_or_insert(inp.now_ms);
+                    if inp.now_ms.saturating_sub(since) < SVOOC_CLIFF_MAX_HOLD_MS {
+                        q = prev;
+                    } else {
+                        self.cliff_hold_since_ms = None;
+                    }
                 } else {
-                    self.cliff_hold_ticks = 0;
+                    self.cliff_hold_since_ms = None;
                 }
             }
         } else {
-            self.cliff_hold_ticks = 0;
+            self.cliff_hold_since_ms = None;
         }
 
         // 2. First write, urgent cut, or ANY downward drop commits immediately.

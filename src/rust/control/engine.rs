@@ -12,8 +12,8 @@ use crate::control::contract::{
 use crate::control::pacer::{ActuatorPacer, ActuatorProfile, PacerInput};
 use crate::control::pid::{
     CvInput, DynamicsObs, GaugeTracker, HwTripObs, VoltageCvVoter, CP_VBUS_CUT_MIN_INTERVAL_MS,
-    CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV, HW_TRIP_DERATE_PCT, LOW_TEMP_HOLD_01C,
-    LOW_TEMP_RESUME_01C,
+    CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV, GAUGE_STALE_TIMEOUT_MS, HW_TRIP_DERATE_PCT,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
 use crate::control::proto::{
     is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FailsafeCutReq, FastProto,
@@ -26,8 +26,8 @@ use crate::control::thresholds::{
     compute_eff_thresholds_full, desired_ladder_mode, effective_temp_bounds_with_svooc,
     pps_55w_unlock_active as eval_pps_55w_unlock_active, should_conservative_engage,
     timer_reset_floor, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyShadowTracker, LadderMode, PpsUnlockStat, SustainedPeakTracker, SvoocStat,
-    TempBounds, TrThrottleObs, TrThrottleTracker, TrVerify, TrVerifyOutcome, WarmStat,
+    KernelSafetyShadowTracker, LadderMode, PpsUnlockStat, SampleGate, SustainedPeakTracker,
+    SvoocStat, TempBounds, TrThrottleObs, TrThrottleTracker, TrVerify, TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps, SocVendor};
 use crate::power::{cap_for_proto_req, ProtoCapReq};
@@ -151,6 +151,7 @@ struct CutRequest {
     ceiling: BusMa,
     tfg_protect: Option<BusMa>,
     kernel_safety: Option<BusMa>,
+    count_episode: bool,
     csv_tag: &'static str,
     log_prefix: String,
 }
@@ -196,9 +197,11 @@ pub(crate) struct ActiveSession {
     /// Active post-`TIMER_RESET` recovery/hold verifier (auto-dropped on any exit or protocol switch).
     pub(crate) tr_verify: Option<TrVerify>,
     pub(crate) failsafe_hits: i64,
-    pub(crate) failsafe_since_ms: u64,
-    pub(crate) failsafe_last_hit_ms: u64,
+    pub(crate) failsafe_gate: SampleGate,
     pub(crate) failsafe_trip_ibus: i64,
+    pub(crate) overvolt_gate: SampleGate,
+    pub(crate) overvolt_level: u8,
+    pub(crate) last_hard_red_ep_seq: u64,
     pub(crate) zero_ibat_hits: i64,
     pub(crate) pps_zero_ibat_since_ms: u64,
     pub(crate) ladder_dead: bool,
@@ -231,9 +234,11 @@ impl ActiveSession {
             last_timer_reset_ms: now_ms,
             tr_verify: None,
             failsafe_hits: 0,
-            failsafe_since_ms: 0,
-            failsafe_last_hit_ms: 0,
+            failsafe_gate: SampleGate::default(),
             failsafe_trip_ibus: 0,
+            overvolt_gate: SampleGate::default(),
+            overvolt_level: 0,
+            last_hard_red_ep_seq: 0,
             zero_ibat_hits: 0,
             pps_zero_ibat_since_ms: 0,
             ladder_dead: false,
@@ -1497,6 +1502,12 @@ impl ControlEngine {
             a.gauge.resync_baseline_sample(vbat, ibat, series, v_high, post_now_ms);
             a.cv.reset_after_timer_reset(&eff, vbat, post_now_ms);
             a.pacer.reset_timing();
+            a.failsafe_hits = 0;
+            a.failsafe_gate.reset();
+            a.failsafe_trip_ibus = 0;
+            a.overvolt_gate.reset();
+            a.overvolt_level = 0;
+            a.last_hard_red_ep_seq = 0;
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
 
             let arm_verify = renego_ok
@@ -1868,8 +1879,7 @@ impl ControlEngine {
         if self.batt.vbat_mv < self.cfg.failsafe {
             if let Some(a) = self.active_mut() {
                 a.failsafe_hits = 0;
-                a.failsafe_since_ms = 0;
-                a.failsafe_last_hit_ms = 0;
+                a.failsafe_gate.reset();
                 a.failsafe_trip_ibus = 0;
             }
             return None;
@@ -1898,12 +1908,39 @@ impl ControlEngine {
         }
         let r_bus = a.cv.dcir.r_bus_mohm(series, v_high, cool_mode);
         let fs_instant = (fs_mv + 25).min(4610);
-        let step_ms = now.saturating_sub(a.failsafe_last_hit_ms);
-        let elapsed = now.saturating_sub(a.failsafe_since_ms);
-        let due_step = vbat >= fs_instant
-            || a.failsafe_hits == 0
-            || (a.gauge.fresh && step_ms >= 500)
-            || (step_ms >= (g_rate as u64).max(800) && elapsed >= 1500);
+        let stale_fb = (g_rate as u64).saturating_mul(3).max(GAUGE_STALE_TIMEOUT_MS);
+        let cur_seq = a.gauge.sample_seq;
+        let due_step = a.failsafe_gate.allow(
+            cur_seq,
+            now,
+            500,
+            stale_fb,
+            vbat >= fs_instant || a.failsafe_hits == 0,
+        );
+        if !due_step {
+            // Frozen repeat frame inside fallback window: honor any tighter hard ceiling
+            // (`KernelSafety` / `Cap`), but NEVER re-cut, count hits, inflate `ov_episodes`,
+            // or repeatedly push `post_cut_calm_until_ms` forward.
+            let dec = MinArbiter::arbitrate(ArbiterReq {
+                votes: MinVotes {
+                    kernel_safety: ks_limit,
+                    failsafe: Some(a.target),
+                    cap: (eff_cap > 0).then_some(BusMa(eff_cap)),
+                    ..MinVotes::default()
+                },
+                adjust: 0,
+                wants_write: false,
+                force_write: false,
+                last_written: a.last_written,
+            });
+            a.target = dec.target;
+            a.last_win_voter = Some(dec.win_voter);
+            return Some(self.finish_tick(obs, std::mem::take(ev), 500, false));
+        }
+
+        let seq_changed =
+            a.failsafe_hits == 0 || vbat >= fs_instant || cur_seq != a.failsafe_gate.last_seq;
+        a.failsafe_gate.mark(cur_seq, now);
         let raw_cut = a.proto.failsafe_cut_target(FailsafeCutReq {
             cur_target: a.target.0,
             ibat_ibus: ibus,
@@ -1912,7 +1949,7 @@ impl ControlEngine {
             min_bus_ma: a.proto.min_regulated_bus_ma(has_ufcs_pr),
             r_bus_mohm: r_bus,
             hits_so_far: a.failsafe_hits,
-            allow_step_cut: due_step,
+            allow_step_cut: true,
         });
         let dec = MinArbiter::arbitrate(ArbiterReq {
             votes: MinVotes {
@@ -1929,32 +1966,17 @@ impl ControlEngine {
         let new_tgt = dec.target.0;
         a.target = BusMa(new_tgt);
         a.last_win_voter = Some(dec.win_voter);
-        a.cv.record_protection_cut(a.target, due_step, now);
+        a.cv.record_protection_cut(a.target, seq_changed, now);
 
-        let mut counted = false;
         if vbat >= fs_instant {
             a.failsafe_hits = hold_ticks;
-            if a.failsafe_since_ms == 0 {
-                a.failsafe_since_ms = now;
-            }
-            a.failsafe_last_hit_ms = now;
-            counted = true;
-        } else if a.failsafe_hits == 0 {
-            a.failsafe_hits = 1;
-            a.failsafe_since_ms = now;
-            a.failsafe_last_hit_ms = now;
-            counted = true;
-        } else if due_step {
+        } else {
             a.failsafe_hits += 1;
-            a.failsafe_last_hit_ms = now;
-            counted = true;
         }
         let (hits, fresh, trip_ibus) = (a.failsafe_hits, a.gauge.fresh, a.failsafe_trip_ibus);
 
-        if counted {
-            Self::log(ev, format!("FAILSAFE vbat={} hits={}/{} fresh={} target={}", vbat, hits, hold_ticks, u8::from(fresh), new_tgt));
-            self.csv(ev, "FAILSAFE");
-        }
+        Self::log(ev, format!("FAILSAFE vbat={} hits={}/{} fresh={} target={}", vbat, hits, hold_ticks, u8::from(fresh), new_tgt));
+        self.csv(ev, "FAILSAFE");
         if hits >= hold_ticks {
             self.session.failsafe_trip_count = self.session.failsafe_trip_count.saturating_add(1);
             let next_cap = compute_failsafe_derate_cap(trip_ibus, new_tgt, floor, self.cap_current, self.session.ovp_cap_ma);
@@ -2459,7 +2481,7 @@ impl ControlEngine {
         };
         let term = {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
-            let gauge_fresh = a.gauge.fresh;
+            let sample_seq = a.gauge.sample_seq;
             a.full_term.step(
                 &self.cfg,
                 &self.eff,
@@ -2469,7 +2491,7 @@ impl ControlEngine {
                     discharging: self.batt.discharging,
                     vbat: CellMv(self.batt.vbat_mv),
                     ibat_ibus,
-                    gauge_fresh,
+                    sample_seq,
                     tail_max_ibus_ma,
                     now_ms: now,
                 },
@@ -2534,6 +2556,9 @@ impl ControlEngine {
         };
         if self.batt.vbat_mv > self.eff.volt_max {
             return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, tfg_protect, false);
+        }
+        if let Some(a) = self.active_mut() {
+            a.overvolt_level = 0;
         }
 
         // Universal 11V open-circuit spike collapse & CP VBUS headroom protection
@@ -2883,6 +2908,7 @@ impl ControlEngine {
                     ceiling: ctx.ceiling,
                     tfg_protect: ctx.tfg_protect,
                     kernel_safety: ctx.kernel_safety,
+                    count_episode: true,
                     csv_tag: "HW_TRIP",
                     log_prefix: format!(
                         "HW_TRIP_DERATE pre_ibus={}mA pre_vbus={}mV spike_vbus={}mV",
@@ -2931,6 +2957,7 @@ impl ControlEngine {
                         ceiling: ctx.ceiling,
                         tfg_protect: ctx.tfg_protect,
                         kernel_safety: ctx.kernel_safety,
+                        count_episode: false,
                         csv_tag: "CP_HEADROOM",
                         log_prefix: format!(
                             "CP_HEADROOM vbus={} >= {} vbat={} ibat={}",
@@ -2993,8 +3020,7 @@ impl ControlEngine {
         let (episodes, soft_cap) = {
             let a = self.active_mut().expect("active");
             a.target = new_tgt;
-            let count_ep = matches!(req.kind, CutKind::HardRed | CutKind::HwTrip);
-            a.cv.record_protection_cut(new_tgt, count_ep, now);
+            a.cv.record_protection_cut(new_tgt, req.count_episode, now);
             if matches!(req.kind, CutKind::CpHeadroom) {
                 a.cv.last_vbus_cut_ms = now;
             }
@@ -3207,6 +3233,7 @@ impl ControlEngine {
         tfg_protect: Option<BusMa>,
         is_hard_red: bool,
     ) -> TickOutput {
+        let now = obs.now_ms;
         let eff_cap = self.effective_cap_ma();
         let (series, v_high, has_ufcs_pr, cool_mode) = (
             self.policy.cell_series,
@@ -3214,9 +3241,28 @@ impl ControlEngine {
             self.caps.has_ufcs_pr,
             self.session.cool_mode_active,
         );
-        let (proto, ceiling, target, last_wr, r_bus) = {
-            let a = self.active().expect("active");
+        let level: u8 = if is_hard_red { 2 } else { 1 };
+        let stale_fb = (self.cfg.gauge_rate as u64)
+            .saturating_mul(3)
+            .max(GAUGE_STALE_TIMEOUT_MS);
+        let (allow_cut, count_episode, proto, ceiling, target, last_wr, r_bus) = {
+            let a = self.active_mut().expect("active");
+            let cur_seq = a.gauge.sample_seq;
+            let escalated = level > a.overvolt_level;
+            let allow = a
+                .overvolt_gate
+                .allow(cur_seq, now, 450, stale_fb, escalated);
+            let cep = is_hard_red && allow && cur_seq != a.last_hard_red_ep_seq;
+            if allow {
+                a.overvolt_gate.mark(cur_seq, now);
+                a.overvolt_level = level;
+                if cep {
+                    a.last_hard_red_ep_seq = cur_seq;
+                }
+            }
             (
+                allow,
+                cep,
                 a.proto,
                 a.ceiling,
                 a.target,
@@ -3224,6 +3270,29 @@ impl ControlEngine {
                 a.cv.dcir.r_bus_mohm(series, v_high, cool_mode),
             )
         };
+        if !allow_cut {
+            // Frozen repeat overvoltage frame inside fallback window: honor tighter hard bounds
+            // without slashing repeatedly, inflating `ov_episodes`, or extending `calm_window`.
+            let dec = MinArbiter::arbitrate(ArbiterReq {
+                votes: MinVotes {
+                    kernel_safety,
+                    tfg_protect,
+                    thermal: Some(BusMa(ceiling.0.max(0))),
+                    overvolt_cut: Some(target),
+                    cap: (eff_cap > 0).then_some(BusMa(eff_cap)),
+                    ..MinVotes::default()
+                },
+                adjust: 0,
+                wants_write: false,
+                force_write: false,
+                last_written: last_wr,
+            });
+            if let Some(a) = self.active_mut() {
+                a.target = dec.target;
+                a.last_win_voter = Some(dec.win_voter);
+            }
+            return self.finish_tick(obs, ev, 500, false);
+        }
         let exceed_vmax = (self.batt.vbat_mv - self.eff.volt_max).max(1);
         let exceed_sp = (self.batt.vbat_mv - self.eff.setpoint).max(1);
         let pps_stall_floor = pps_floor_stall_min_target(
@@ -3278,6 +3347,7 @@ impl ControlEngine {
                 ceiling,
                 tfg_protect,
                 kernel_safety,
+                count_episode,
                 csv_tag,
                 log_prefix,
             },

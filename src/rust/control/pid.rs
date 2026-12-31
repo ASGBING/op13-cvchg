@@ -13,10 +13,18 @@ use crate::control::proto::{
     is_cp_vbus_in_11v_band, pps_floor_stall_min_target, FastProto, PpsFloorObs, PpsVbusFloorGuard,
     PPS_STOP_BRAKE_CELL_MA,
 };
-use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds};
+use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds, SampleGate};
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
 
 const INTEGRAL_CLAMP_MVS: i64 = 120;
+/// Unchanged fuel-gauge timeout (ms) before flagging `stale` (widened to 3.5s so flat steady CV
+/// does not falsely lock out control while genuinely hung gauges are still detected).
+pub(crate) const GAUGE_STALE_TIMEOUT_MS: u64 = 3500;
+/// Bounded steady-state stale probe cadence & consecutive limit (below `eff.warn` only) so flat
+/// constant readings can break deadlock with 1-2 minimal fine steps without blindly driving a
+/// truly hung fuel gauge into overvoltage.
+const STALE_PROBE_INTERVAL_MS: u64 = 4000;
+const STALE_PROBE_MAX_STEPS: u8 = 2;
 pub(crate) const LOW_TEMP_HOLD_01C: i64 = 150;
 pub(crate) const LOW_TEMP_RESUME_01C: i64 = 170;
 
@@ -166,7 +174,7 @@ impl HwTripDetector {
     }
 }
 
-/// Fuel-gauge freshness and single-tick IBUS delta tracker (sole freshness authority).
+/// Fuel-gauge freshness, monotonic observation frame sequence (`sample_seq`), and single-tick IBUS delta tracker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GaugeTracker {
     pub(crate) last_vbat: i64,
@@ -174,6 +182,7 @@ pub(crate) struct GaugeTracker {
     pub(crate) prev_ibat: i64,
     pub(crate) last_ibus: BusMa,
     pub(crate) change_ms: u64,
+    pub(crate) sample_seq: u64,
     pub(crate) dv_mv: i64,
     pub(crate) di_ma: i64,
     pub(crate) di_ibus: i64,
@@ -211,6 +220,7 @@ impl GaugeTracker {
         self.last_ibus = series.cell_to_bus(ibat, v_high_ok);
         self.has_ibus_sample = true;
         self.change_ms = now_t;
+        self.sample_seq = self.sample_seq.wrapping_add(1).max(1);
         self.dv_mv = 0;
         self.di_ma = 0;
         self.di_ibus = 0;
@@ -246,6 +256,7 @@ impl GaugeTracker {
             self.last_ibus = cur_ibus;
             self.has_ibus_sample = true;
             self.change_ms = now_t;
+            self.sample_seq = self.sample_seq.wrapping_add(1).max(1);
             self.fresh = true;
             self.seen_fresh = true;
             self.stale = false;
@@ -258,7 +269,7 @@ impl GaugeTracker {
             }
         } else {
             self.fresh = false;
-            self.stale = now_t.saturating_sub(self.change_ms) >= 2500;
+            self.stale = now_t.saturating_sub(self.change_ms) >= GAUGE_STALE_TIMEOUT_MS;
         }
     }
 
@@ -479,7 +490,11 @@ pub(crate) struct VoltageCvVoter {
     pub(crate) last_error: i64,
     pub(crate) last_ms: u64,
     pub(crate) last_raise_ms: u64,
-    pub(crate) last_down_ms: u64,
+    pub(crate) down_gate: SampleGate,
+    neg_int_seq: u64,
+    stale_probe_seq: u64,
+    stale_probe_steps: u8,
+    last_stale_probe_ms: u64,
     pub(crate) post_cut_calm_until_ms: u64,
     /// Recovering soft ceiling armed by overvolt/CP/HW-trip cuts (never permanently locked).
     pub(crate) ov_soft_cap: Option<BusMa>,
@@ -503,7 +518,11 @@ impl VoltageCvVoter {
         self.last_error = eff.setpoint - vbat.0;
         self.last_ms = now_t;
         self.last_raise_ms = 0;
-        self.last_down_ms = 0;
+        self.down_gate.reset();
+        self.neg_int_seq = 0;
+        self.stale_probe_seq = 0;
+        self.stale_probe_steps = 0;
+        self.last_stale_probe_ms = 0;
         self.post_cut_calm_until_ms = 0;
         self.ov_soft_cap = None;
         self.last_vbus_cut_ms = 0;
@@ -642,6 +661,13 @@ impl VoltageCvVoter {
         // Smooth deadlock-free recovery of post-cut soft ceiling
         self.step_ov_soft_cap_recovery(inp, v_pred, eff_dv_dead, r_bus, vbus_recover_blocked);
 
+        // Reset bounded stale-probe budget whenever a genuinely new gauge frame arrives.
+        if g.sample_seq != self.stale_probe_seq {
+            self.stale_probe_seq = g.sample_seq;
+            self.stale_probe_steps = 0;
+            self.last_stale_probe_ms = 0;
+        }
+
         // Bounded anti-windup error integral (mV*s)
         let error = eff.setpoint - vbat;
         self.last_error = error;
@@ -659,7 +685,12 @@ impl VoltageCvVoter {
             if self.integral_mvs > 0 {
                 self.integral_mvs /= 4;
             }
-            self.integral_mvs += (error * dt_ms / 1000).min(-1);
+            // Never repeatedly decrement negative integral on frozen repeat ticks (would bypass
+            // `jitter_only` at `setpoint + 1mV` after 4s of 200ms ticks).
+            if g.fresh || g.sample_seq != self.neg_int_seq {
+                self.neg_int_seq = g.sample_seq;
+                self.integral_mvs += (error * dt_ms / 1000).min(-1);
+            }
         } else {
             self.integral_mvs = self.integral_mvs * 3 / 4;
         }
@@ -677,8 +708,11 @@ impl VoltageCvVoter {
             } else {
                 (vbat + g.dv_mv) - eff.setpoint
             };
-            // Strict freshness pacing: prevents 5 Hz stale-sample over-cutting (RMX6688 / v3 regression)
-            let down_pace_ok = g.fresh || now.saturating_sub(self.last_down_ms) >= 500;
+            // Unified sample_seq pacing: cuts immediately on fresh frames (>=200ms), suppresses
+            // frozen-frame repeat cuts until bounded safety fallback (>= max(3*gauge_rate, 3500ms)).
+            let stale_down_ms =
+                (inp.cfg.gauge_rate as u64).saturating_mul(3).max(GAUGE_STALE_TIMEOUT_MS);
+            let down_pace_ok = self.down_gate.allow(g.sample_seq, now, 200, stale_down_ms, false);
             let jitter_only = vbat == eff.setpoint + 1 && !g.fresh && self.integral_mvs > -20;
             if down_pace_ok && !jitter_only {
                 let base = if !inp.discharging && inp.ibat_ibus.0 > 0 && over_mv >= 2 {
@@ -716,7 +750,7 @@ impl VoltageCvVoter {
                 }
 
                 if next < target {
-                    self.last_down_ms = now;
+                    self.down_gate.mark(g.sample_seq, now);
                     return (BusMa(next), -1, true, false, false);
                 }
             }
@@ -833,10 +867,21 @@ impl VoltageCvVoter {
             None
         };
 
+        // Bounded steady-state stale probe: if flat constant readings below `eff.warn` tripped
+        // `g.stale`, allow at most `STALE_PROBE_MAX_STEPS` (2) single fine-step nudges spaced
+        // >= 4s apart. A live gauge responds immediately and resets the counter; a truly hung
+        // fuel gauge stops climbing after 2 minimal probes and never drives into overvoltage.
+        let stale_probe_ok = g.stale
+            && vbat < eff.warn
+            && self.stale_probe_steps < STALE_PROBE_MAX_STEPS
+            && now.saturating_sub(g.change_ms) >= STALE_PROBE_INTERVAL_MS
+            && (self.last_stale_probe_ms == 0
+                || now.saturating_sub(self.last_stale_probe_ms) >= STALE_PROBE_INTERVAL_MS);
+
         let can_raise = inp.v_high_ok
             && !inp.discharging
             && g.seen_fresh
-            && !g.stale
+            && (!g.stale || stale_probe_ok)
             && !vbus_hold_raise
             && !calm
             && !surge_brake
@@ -845,45 +890,8 @@ impl VoltageCvVoter {
             && lead_headroom != Some(0);
 
         if can_raise {
-            let dv_room = (eff.setpoint - eff_dv_dead) - v_pred;
-            let deep_cc = v_pred < eff.warn - 80
-                && (inp.soc < 75 || (inp.led_on && inp.soc < 80))
-                && !self.dcir.high_r_mode
-                && !inp.cool_mode
-                && !g.slow_mode
-                && self.ov_soft_cap.is_none();
-
-            let (fresh_ok, min_interval_ms, dv_budget, max_step) = if deep_cc {
-                let cc_max = if inp.proto == FastProto::Pps {
-                    (inp.cfg.ramp_coarse_ma * 2).min(1000)
-                } else {
-                    inp.cfg.ramp_coarse_ma.max(300)
-                };
-                let iv = if inp.proto == FastProto::Pps { 1000 } else { 0 };
-                (true, iv, (dv_room * 55 / 100).clamp(15, 75), cc_max)
-            } else if v_pred >= eff.stop || inp.soc >= 85 {
-                let cap_s = if v_pred >= eff.stop || inp.soc >= 90 {
-                    100.max(fine_step)
-                } else {
-                    150.max(fine_step)
-                };
-                (g.fresh, 1500, (dv_room * 25 / 100).clamp(4, 12), cap_s)
-            } else if v_pred >= eff.warn || self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
-                let cap_s = if self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
-                    HIGH_R_COARSE_CAP_MA
-                } else {
-                    250
-                };
-                (g.fresh, 1000, (dv_room * 30 / 100).clamp(6, 20), cap_s)
-            } else {
-                (g.fresh, 500, (dv_room * 40 / 100).clamp(10, 35), 300)
-            };
-
-            let interval_ok = self.last_raise_ms == 0
-                || now.saturating_sub(self.last_raise_ms) >= min_interval_ms;
-
-            if fresh_ok && interval_ok {
-                let mut step = ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step);
+            if g.stale {
+                let mut step = fine_step;
                 if let Some(lh) = lead_headroom {
                     step = step.min(lh);
                 }
@@ -894,10 +902,69 @@ impl VoltageCvVoter {
                     }
                     if next > target {
                         self.last_raise_ms = now;
+                        self.last_stale_probe_ms = now;
+                        self.stale_probe_steps = self.stale_probe_steps.saturating_add(1);
                         if !self.pps_floor.armed || inp.ibat_ibus.0 - next <= 100 {
                             self.pps_floor.clear();
                         }
                         return (BusMa(next), 1, true, false, false);
+                    }
+                }
+            } else {
+                let dv_room = (eff.setpoint - eff_dv_dead) - v_pred;
+                let deep_cc = v_pred < eff.warn - 80
+                    && (inp.soc < 75 || (inp.led_on && inp.soc < 80))
+                    && !self.dcir.high_r_mode
+                    && !inp.cool_mode
+                    && !g.slow_mode
+                    && self.ov_soft_cap.is_none();
+
+                let (fresh_ok, min_interval_ms, dv_budget, max_step) = if deep_cc {
+                    let cc_max = if inp.proto == FastProto::Pps {
+                        (inp.cfg.ramp_coarse_ma * 2).min(1000)
+                    } else {
+                        inp.cfg.ramp_coarse_ma.max(300)
+                    };
+                    let iv = if inp.proto == FastProto::Pps { 1000 } else { 0 };
+                    (true, iv, (dv_room * 55 / 100).clamp(15, 75), cc_max)
+                } else if v_pred >= eff.stop || inp.soc >= 85 {
+                    let cap_s = if v_pred >= eff.stop || inp.soc >= 90 {
+                        100.max(fine_step)
+                    } else {
+                        150.max(fine_step)
+                    };
+                    (g.fresh, 1500, (dv_room * 25 / 100).clamp(4, 12), cap_s)
+                } else if v_pred >= eff.warn || self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
+                    let cap_s = if self.dcir.high_r_mode || inp.cool_mode || vbus_near_warn || g.slow_mode {
+                        HIGH_R_COARSE_CAP_MA
+                    } else {
+                        250
+                    };
+                    (g.fresh, 1000, (dv_room * 30 / 100).clamp(6, 20), cap_s)
+                } else {
+                    (g.fresh, 500, (dv_room * 40 / 100).clamp(10, 35), 300)
+                };
+
+                let interval_ok = self.last_raise_ms == 0
+                    || now.saturating_sub(self.last_raise_ms) >= min_interval_ms;
+
+                if fresh_ok && interval_ok {
+                    let mut step = ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step);
+                    if let Some(lh) = lead_headroom {
+                        step = step.min(lh);
+                    }
+                    if step >= fine_step || (step > 0 && target < min_reg) {
+                        let mut next = target.saturating_add(step).max(min_reg);
+                        if let Some(sc) = self.ov_soft_cap {
+                            next = next.min(sc.0.max(target));
+                        }
+                        if next > target {
+                            self.last_raise_ms = now;
+                            if !self.pps_floor.armed || inp.ibat_ibus.0 - next <= 100 {
+                                self.pps_floor.clear();
+                            }
+                            return (BusMa(next), 1, true, false, false);
+                        }
                     }
                 }
             }

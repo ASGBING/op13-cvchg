@@ -1362,20 +1362,20 @@ fn test_phase3_cv_deadband_soft_ratchet_dual_term_and_1s_di_ibus() {
     let mut ft = FullTermTracker::default();
     // 1S cell 2600mA -> ibat_ibus=1300 > 1100 -> no primary cutoff
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 1000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1300), sample_seq: 1, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 1000 }),
         FullTermOutcome::None
     );
     // 1S cell 2000mA -> ibat_ibus=1000 <= 1100 -> Primary after 3 fresh/spaced ticks
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 2000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 3000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 4000 }), FullTermOutcome::Primary);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), sample_seq: 2, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 2000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), sample_seq: 3, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 3000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 100, discharging: false, vbat: CellMv(4555), ibat_ibus: BusMa(1000), sample_seq: 4, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 4000 }), FullTermOutcome::Primary);
 
     // Tail fallback at SOC=98, cv_only=true, vbat >= setpoint - 15, ibat_ibus <= 350 for 30s
     ft = FullTermTracker::default();
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 10_000 }), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 39_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4545), ibat_ibus: BusMa(340), sample_seq: 1, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 10_000 }), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4548), ibat_ibus: BusMa(320), sample_seq: 2, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 39_000 }), FullTermOutcome::None);
     assert_eq!(
-        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), gauge_fresh: true, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 40_000 }),
+        ft.step(&cfg_std, &eff_std, FullTermSample { in_cv_zone: true, ui_soc: 98, discharging: false, vbat: CellMv(4550), ibat_ibus: BusMa(310), sample_seq: 3, tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA, now_ms: 40_000 }),
         FullTermOutcome::TailFallback { duration_ms: 30_000 }
     );
 
@@ -7519,33 +7519,33 @@ fn test_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
     let cfg = Config::default();
     let eff = compute_eff_thresholds(&cfg, 15);
     let mut ft = FullTermTracker::default();
-    let mk_s = |now_ms: u64, ibat: i64, fresh: bool| FullTermSample {
+    let mk_s = |now_ms: u64, ibat: i64, sample_seq: u64| FullTermSample {
         in_cv_zone: true,
         ui_soc: 100,
         discharging: false,
         vbat: CellMv(4532),
         ibat_ibus: BusMa(ibat),
-        gauge_fresh: fresh,
+        sample_seq,
         tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_MA,
         now_ms,
     };
     // PLC110 R3 replay: 3 ticks over 408ms on 1 stale frame (710 mA) -> stays at 1/3, then 1394 mA resets!
-    assert_eq!(ft.step(&cfg, &eff, mk_s(10_000, 710, true)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_000, 710, 1)), FullTermOutcome::None);
     assert_eq!(ft.primary_hits, 1);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(10_204, 710, false)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(10_408, 710, false)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_204, 710, 1)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_408, 710, 1)), FullTermOutcome::None);
     assert_eq!(ft.primary_hits, 1, "stale 200ms ticks must not double-count single 1s frame");
-    // Even 200ms async vbat wiggle (`fresh=true` at +200ms) must not double-count
-    assert_eq!(ft.step(&cfg, &eff, mk_s(10_600, 710, false)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(10_800, 1394, true)), FullTermOutcome::None);
+    // Even 200ms async vbat wiggle (new seq at +200ms) must not double-count inside 500ms min_fresh_ms
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_600, 710, 1)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(10_800, 1394, 2)), FullTermOutcome::None);
     assert_eq!(ft.primary_hits, 0, "current bounce above term_curr must reset primary_hits");
 
     // Genuine termination across 3 distinct 1s gauge cycles (~2.0s) succeeds
-    assert_eq!(ft.step(&cfg, &eff, mk_s(20_000, 889, true)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(20_200, 889, false)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(21_000, 885, true)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(21_200, 885, false)), FullTermOutcome::None);
-    assert_eq!(ft.step(&cfg, &eff, mk_s(22_000, 880, true)), FullTermOutcome::Primary);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(20_000, 889, 3)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(20_200, 889, 3)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(21_000, 885, 4)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(21_200, 885, 4)), FullTermOutcome::None);
+    assert_eq!(ft.step(&cfg, &eff, mk_s(22_000, 880, 5)), FullTermOutcome::Primary);
 
     // UFCS PR=1 550mA tail fallback succeeds where 350mA would hang above 500mA hardware floor
     let mut ft_pr = FullTermTracker::default();
@@ -7555,7 +7555,7 @@ fn test_term_fresh_dedup_low_curr_bus_drop_and_expanded_voters() {
         discharging: false,
         vbat: CellMv(4550),
         ibat_ibus: BusMa(520),
-        gauge_fresh: true,
+        sample_seq: now_ms / 1000,
         tail_max_ibus_ma: FullTermTracker::TAIL_MAX_IBUS_UFCS_PR_MA,
         now_ms,
     };
@@ -7713,8 +7713,8 @@ fn test_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
     assert_eq!(ActuatorProfile::UfcsPr.quantize(300, true, Some(300)), 300);
 
     // 3. Non-ADSP AP-SVOOC boundary cliff hysteresis (`598 -> 500 mA` PKG110 fix):
-    //    holds 600 mA up to 2 ticks when within 25 mA and <= hard_cap_ma; drops on 3rd tick,
-    //    or immediately when hard_cap_ma < 600 or urgent_cut == true!
+    //    time-bounded (`1200 ms`) so 500 ms polling on a 1000 ms frozen frame holds 600 mA,
+    //    then drops cleanly once >= 1200 ms elapse (or immediately when hard_cap_ma < 600 / urgent_cut).
     let mut sv_pacer = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
     let p0 = sv_pacer.commit(PacerInput {
         raw_ma: 600,
@@ -7729,21 +7729,28 @@ fn test_min_arbiter_pacer_vooc_ceiling_safety_and_dt_cp_headroom() {
         in_cv_zone: true, urgent_cut: false,
         now_ms: 1500,
     });
-    assert_eq!(p1.committed_ma, 600, "tick 1 near 600mA cliff must hold 600mA");
+    assert_eq!(p1.committed_ma, 600, "t=0ms near 600mA cliff must hold 600mA");
     let p2 = sv_pacer.commit(PacerInput {
-        raw_ma: 595,
+        raw_ma: 598,
         hard_cap_ma: Some(3000),
         in_cv_zone: true, urgent_cut: false,
         now_ms: 2000,
     });
-    assert_eq!(p2.committed_ma, 600, "tick 2 near 600mA cliff still holds 600mA");
+    assert_eq!(p2.committed_ma, 600, "t=+500ms frozen near 600mA cliff still holds 600mA");
     let p3 = sv_pacer.commit(PacerInput {
-        raw_ma: 595,
+        raw_ma: 598,
         hard_cap_ma: Some(3000),
         in_cv_zone: true, urgent_cut: false,
         now_ms: 2500,
     });
-    assert_eq!(p3.committed_ma, 500, "3rd consecutive sub-600mA tick drops cleanly to 500mA");
+    assert_eq!(p3.committed_ma, 600, "t=+1000ms frozen 1s gauge frame must still hold 600mA");
+    let p4 = sv_pacer.commit(PacerInput {
+        raw_ma: 595,
+        hard_cap_ma: Some(3000),
+        in_cv_zone: true, urgent_cut: false,
+        now_ms: 2700,
+    });
+    assert_eq!(p4.committed_ma, 500, "sustained sub-600mA >= 1200ms drops cleanly to 500mA");
 
     // Cap violation or urgent_cut bypasses cliff hysteresis immediately
     let mut sv_urgent = ActuatorPacer::new(ActuatorProfile::NonAdspSvooc);
@@ -8156,10 +8163,12 @@ fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
     assert!(out1.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("hits=1/3"))));
     assert_eq!(eng.active().unwrap().cv.ov_episodes, 1);
 
-    // Intermediate stale ticks before `step_ms >= max(g_rate, 800) && elapsed >= 1500`:
-    // identical (vbat=4595, ibat=5000) keeps `gauge.fresh == false` -> MUST neither cut, count hits,
-    // nor inflate `ov_episodes`, while keeping the calm window refreshed during sustained overvoltage.
-    for ts in [3_500u64, 4_200u64] {
+    // Intermediate frozen repeat ticks inside the 3.5s safety fallback window:
+    // identical (vbat=4595, ibat=5000) keeps `sample_seq` unchanged -> MUST neither cut,
+    // count hits, inflate `ov_episodes`, nor repeatedly extend `post_cut_calm_until_ms`!
+    let calm_after_tick1 = eng.active().unwrap().cv.post_cut_calm_until_ms;
+    assert_eq!(calm_after_tick1, 3_000 + POST_CUT_CALM_MS);
+    for ts in [3_500u64, 4_200u64, 5_500u64, 6_000u64] {
         let out_mid = eng.step_tick(&mk_ufcs(ts, 4595, 5000));
         let mid_ma = match out_mid.hw.control {
             ControlOut::Active { bus_ma, .. } => bus_ma,
@@ -8167,7 +8176,7 @@ fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
         };
         assert_eq!(
             mid_ma, fs1_ma,
-            "intermediate stale tick {} must not blindly cut before time window",
+            "intermediate frozen tick {} must not blindly cut before 3.5s fallback window",
             ts
         );
         assert!(
@@ -8175,27 +8184,28 @@ fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
                 .events
                 .iter()
                 .any(|e| matches!(e, TickEvent::Log(m) if m.contains("FAILSAFE vbat="))),
-            "intermediate stale tick {} must not increment FAILSAFE hits: {:?}",
+            "intermediate frozen tick {} must not increment FAILSAFE hits: {:?}",
             ts,
             out_mid.events
         );
         let cv = &eng.active().unwrap().cv;
         assert_eq!(
             cv.ov_episodes, 1,
-            "intermediate stale tick {} must not inflate ov_episodes",
+            "intermediate frozen tick {} must not inflate ov_episodes",
             ts
         );
         assert_eq!(
             cv.post_cut_calm_until_ms,
-            ts + POST_CUT_CALM_MS,
-            "intermediate stale tick {} should keep calm window refreshed while vbat >= failsafe",
+            calm_after_tick1,
+            "intermediate frozen tick {} must not keep pushing calm window forward",
             ts
         );
     }
 
-    // Tick 2 at 4600ms (step_ms=1600 >= 1000 && elapsed=1600 >= 1500, still stale fresh=0):
-    // MUST BOTH increment hits=2/3 AND actually execute 50%/floor pullback (<= derate_floor_ma)!
-    let out2 = eng.step_tick(&mk_ufcs(4_600, 4595, 5000));
+    // Tick 2 at 6500ms (elapsed=3500ms >= 3500ms safety fallback, still frozen fresh=0):
+    // MUST BOTH increment hits=2/3 AND actually execute 50%/floor pullback (<= derate_floor_ma),
+    // without inflating `ov_episodes` twice on the same frozen `sample_seq`!
+    let out2 = eng.step_tick(&mk_ufcs(6_500, 4595, 5000));
     let fs2_ma = match out2.hw.control {
         ControlOut::Active { bus_ma, .. } => bus_ma,
         other => panic!("expected Active on FAILSAFE tick 2, got {:?}", other),
@@ -8214,11 +8224,15 @@ fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
         "expected stale Tick 2 hits=2/3 log, got {:?}",
         out2.events
     );
-    assert_eq!(eng.active().unwrap().cv.ov_episodes, 2);
+    assert_eq!(
+        eng.active().unwrap().cv.ov_episodes,
+        1,
+        "same frozen sample_seq fallback must not double-count ov_episodes"
+    );
     assert!(!out2.hw.chg_disable, "hits=2/3 must not latch CHG_DISABLE yet");
 
-    // Tick 3 at 5700ms (step_ms=1100 >= 1000 && elapsed=2700 >= 1500) -> hits=3/3 latches CHG_DISABLE.
-    let out3 = eng.step_tick(&mk_ufcs(5_700, 4595, 5000));
+    // Tick 3 at 10000ms (another >=3500ms stale fallback) -> hits=3/3 latches CHG_DISABLE.
+    let out3 = eng.step_tick(&mk_ufcs(10_000, 4595, 5000));
     assert!(out3.hw.chg_disable, "hits=3/3 must latch CHG_DISABLE");
     assert!(
         out3.events
@@ -8227,6 +8241,170 @@ fn test_failsafe_stale_gauge_syncs_step_cut_and_hit_counting() {
         "expected FAILSAFE latch log, got {:?}",
         out3.events
     );
+}
+
+#[test]
+fn test_freeze_frame_guards_hard_red_cv_down_neg_integral_and_bounded_stale_probe() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs};
+
+    // 1. PKC110-class frozen HARD_RED (4572mV/1900mA held for 3s at 500ms ticks):
+    //    cuts ONCE, keeps ov_episodes=1, does NOT slash 6 times to 300mA.
+    let pol = DevicePolicy::op13_baseline();
+    let cfg = Config::default_for(&pol);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng, _) = ControlEngine::new(cfg.clone(), pol.clone(), caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(300),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_u = |now_ms: u64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 84,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 280,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng.step_tick(&mk_u(1_000, 4420, 4000));
+    let _ = eng.step_tick(&mk_u(2_000, 4440, 4000));
+    let hr0 = eng.step_tick(&mk_u(3_000, 4572, 4000));
+    let hr0_ma = match hr0.hw.control {
+        ControlOut::Active { bus_ma, .. } => bus_ma,
+        other => panic!("expected Active on HARD_RED, got {:?}", other),
+    };
+    assert_eq!(eng.active().unwrap().cv.ov_episodes, 1);
+    for ts in [3_500u64, 4_000, 4_500, 5_000, 5_500, 6_000] {
+        let out = eng.step_tick(&mk_u(ts, 4572, 4000));
+        let ma = match out.hw.control {
+            ControlOut::Active { bus_ma, .. } => bus_ma,
+            other => panic!("expected Active on frozen HARD_RED tick {}, got {:?}", ts, other),
+        };
+        assert_eq!(ma, hr0_ma, "frozen HARD_RED at {}ms must not repeatedly slash", ts);
+        assert_eq!(eng.active().unwrap().cv.ov_episodes, 1, "frozen HARD_RED must not inflate ov_episodes");
+    }
+    // At >= 3500ms stale fallback (6500ms), safety fallback cuts once MORE without inflating ov_episodes.
+    let hr_fb = eng.step_tick(&mk_u(6_500, 4572, 4000));
+    let hr_fb_ma = match hr_fb.hw.control {
+        ControlOut::Active { bus_ma, .. } => bus_ma,
+        other => panic!("expected Active on HARD_RED fallback, got {:?}", other),
+    };
+    assert!(hr_fb_ma < hr0_ma, "3.5s stale fallback must still execute safety cut ({} -> {})", hr0_ma, hr_fb_ma);
+    assert_eq!(eng.active().unwrap().cv.ov_episodes, 1, "stale fallback on same seq must not inflate ov_episodes");
+
+    // 2. VoltageCvVoter regular over-setpoint (+2mV) frozen frame does NOT cut every 500ms,
+    //    and frozen +1mV does NOT wind negative integral down every 200ms.
+    let eff = compute_eff_thresholds(&cfg, 15);
+    let mut g = GaugeTracker::default();
+    g.update_sample(CellMv(4550), CellMa(3000), CellSeries::S2, true, 1_000);
+    g.update_sample(CellMv(eff.setpoint + 2), CellMa(3000), CellSeries::S2, true, 2_000);
+    let mut cv = VoltageCvVoter::default();
+    let step_cv = |cv: &mut VoltageCvVoter, g: &GaugeTracker, vbat: i64, now_ms: u64, tgt: i64| {
+        cv.step(&CvInput {
+            cfg: &cfg,
+            eff: &eff,
+            gauge: g,
+            proto: FastProto::Ufcs,
+            has_ufcs_pr: false,
+            pacer_step_ma: 50,
+            series: CellSeries::S2,
+            vbat: CellMv(vbat),
+            vbus_mv: 9200,
+            vbus_warn_mv: 9780,
+            ibat_ibus: BusMa(3000),
+            soc: 70,
+            discharging: false,
+            v_high_ok: true,
+            led_on: false,
+            cap: BusMa(9100),
+            tfg_protect: None,
+            thermal_ceil: BusMa(9100),
+            kernel_safety: None,
+            now_ms,
+            dt_ms: 500,
+            target: BusMa(tgt),
+            last_written: BusMa(tgt),
+            cool_mode: false,
+        })
+    };
+    let d1 = step_cv(&mut cv, &g, eff.setpoint + 2, 2_000, 3000);
+    assert!(d1.target_current.0 < 3000, "fresh +2mV tick must step down");
+    let mut cur_t = d1.target_current.0;
+    for ts in [2_500u64, 3_000, 3_500, 4_000, 4_500, 5_000] {
+        g.update_sample(CellMv(eff.setpoint + 2), CellMa(3000), CellSeries::S2, true, ts);
+        let d = step_cv(&mut cv, &g, eff.setpoint + 2, ts, cur_t);
+        assert_eq!(d.target_current.0, cur_t, "frozen +2mV tick {}ms must NOT re-cut", ts);
+        cur_t = d.target_current.0;
+    }
+    // Frozen +1mV at 200ms ticks must not wind negative integral below -20 to defeat jitter_only
+    let mut g_jit = GaugeTracker::default();
+    g_jit.update_sample(CellMv(4550), CellMa(3000), CellSeries::S2, true, 1_000);
+    g_jit.update_sample(CellMv(eff.setpoint + 1), CellMa(3000), CellSeries::S2, true, 2_000);
+    let mut cv_jit = VoltageCvVoter::default();
+    for i in 1..=25u64 {
+        let ts = 2_000 + i * 200;
+        g_jit.update_sample(CellMv(eff.setpoint + 1), CellMa(3000), CellSeries::S2, true, ts);
+        let _ = step_cv(&mut cv_jit, &g_jit, eff.setpoint + 1, ts, 3000);
+    }
+    assert!(
+        cv_jit.integral_mvs > -20,
+        "frozen +1mV must not wind negative integral down every 200ms, got {}",
+        cv_jit.integral_mvs
+    );
+
+    // 3. Bounded stale steady-state probe: below eff.warn allows at most 2 fine steps (>=4s apart)
+    //    and then stops; above eff.warn NEVER probes blindly.
+    let mut g_st = GaugeTracker::default();
+    g_st.update_sample(CellMv(4200), CellMa(3000), CellSeries::S2, true, 1_000);
+    g_st.update_sample(CellMv(4210), CellMa(3000), CellSeries::S2, true, 2_000);
+    let mut cv_st = VoltageCvVoter::default();
+    let mut tgt = 3000;
+    // Unchanged until 6000ms (age=4000ms >= 3500ms stale & >= 4000ms probe interval): probe #1 (+50mA)
+    g_st.update_sample(CellMv(4210), CellMa(3000), CellSeries::S2, true, 6_000);
+    assert!(g_st.stale);
+    let p1 = step_cv(&mut cv_st, &g_st, 4210, 6_000, tgt);
+    assert_eq!(p1.target_current.0, 3050, "stale probe #1 below warn should nudge +fine_step");
+    tgt = p1.target_current.0;
+    // 10000ms (+4000ms): probe #2 (+50mA)
+    g_st.update_sample(CellMv(4210), CellMa(3000), CellSeries::S2, true, 10_000);
+    let p2 = step_cv(&mut cv_st, &g_st, 4210, 10_000, tgt);
+    assert_eq!(p2.target_current.0, 3100, "stale probe #2 below warn should nudge +fine_step");
+    tgt = p2.target_current.0;
+    // 14000ms, 20000ms: hung gauge STILL unchanged -> MUST stop probing after 2 blind steps!
+    for ts in [14_000u64, 20_000] {
+        g_st.update_sample(CellMv(4210), CellMa(3000), CellSeries::S2, true, ts);
+        let p = step_cv(&mut cv_st, &g_st, 4210, ts, tgt);
+        assert_eq!(p.target_current.0, 3100, "hung gauge must stop blind stale probing after 2 steps");
+    }
+    // Stale at vbat >= eff.warn NEVER blind-probes
+    let mut g_warn = GaugeTracker::default();
+    g_warn.update_sample(CellMv(eff.warn - 5), CellMa(3000), CellSeries::S2, true, 1_000);
+    g_warn.update_sample(CellMv(eff.warn), CellMa(3000), CellSeries::S2, true, 2_000);
+    g_warn.update_sample(CellMv(eff.warn), CellMa(3000), CellSeries::S2, true, 7_000);
+    assert!(g_warn.stale);
+    let mut cv_warn = VoltageCvVoter::default();
+    let pw = step_cv(&mut cv_warn, &g_warn, eff.warn, 7_000, 3000);
+    assert_eq!(pw.target_current.0, 3000, "stale gauge at vbat >= eff.warn must NEVER blind-probe");
 }
 
 #[test]
