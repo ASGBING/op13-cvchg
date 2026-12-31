@@ -371,10 +371,7 @@ jobs:
             TITLE_SUFFIX=" [Pre-release]"
             PRERELEASE_ARGS=(--prerelease)
           fi
-          DEPLOY_UPDATE_FEED=false
-          if [ "$IS_PRERELEASE" = "false" ]; then
-            DEPLOY_UPDATE_FEED=true
-          fi
+          DEPLOY_UPDATE_FEED=true
           echo "DEPLOY_UPDATE_FEED=$DEPLOY_UPDATE_FEED"
 
           NOTES_FILE="release-notes/${TAG}.md"
