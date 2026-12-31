@@ -249,11 +249,13 @@ impl ThermalState {
     pub(super) fn anchor_for_drop(&mut self, req: ThermalAnchorReq) -> Option<i64> {
         if !self.init
             || req.live_ma.0 <= 0
+            || req.cap.0 <= 0
             || req.temp.0 < req.target.0.saturating_add(req.min_temp_margin)
         {
             return None;
         }
-        let anchor = req.live_ma.0.clamp(req.floor.0, req.cap.0);
+        let lo = req.floor.0.min(req.cap.0).max(0);
+        let anchor = req.live_ma.0.clamp(lo, req.cap.0);
         if self.ith_cur >= anchor.saturating_add(req.min_drop_ma.max(1)) {
             let prev = self.ith_cur;
             self.ith_cur = anchor;
@@ -310,7 +312,6 @@ impl TfgGuardState {
         now_ms: u64,
     ) -> Option<BusMa> {
         let cap_ma = cap.0;
-        let floor_ma = floor.0.max(300).min(cap_ma.max(300));
         let Some(st) = tfg.filter(|s| s.ok && s.seq > 0) else {
             if self.active {
                 self.active = false;
@@ -331,8 +332,12 @@ impl TfgGuardState {
         }
 
         if cap_ma <= 0 {
+            if self.active {
+                self.active = false;
+            }
             return None;
         }
+        let floor_ma = floor.0.max(300).min(cap_ma).max(0);
 
         let temp = self.last_temp;
         let (_, slope10) =

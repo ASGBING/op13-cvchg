@@ -30,7 +30,7 @@ use crate::control::thresholds::{
     SvoocStat, TempBounds, TrThrottleObs, TrThrottleTracker, TrVerify, TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps, SocVendor};
-use crate::power::{cap_for_proto_req, ProtoCapReq};
+use crate::power::{cap_for_proto_req, cap_sample_is_placeholder, CapSanityObs, ProtoCapReq};
 use crate::sys::{is_valid_cell_vbat_mv, BatteryLog, MODULE_VERSION};
 use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
@@ -51,6 +51,11 @@ const FAILSAFE_HIGH_SOC_HANDOVER_MS: u64 = 30_000;
 const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
 /// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
 pub(crate) const ADSP_VOOC_RATCHET_SOC: i64 = 76;
+/// Short-window debounce (ms) riding through single-tick `cpa_power=0` / placeholder cap glitches
+/// while `Active` / `AdspVoocAssist` stays on the same high-voltage protocol, and single-tick
+/// `vbus=29 mV` glitches in `AdspVoocAssist` (aligned with `try_bus_drop`'s 3500 ms debounce).
+const ACTIVE_CAP_INVALID_DEBOUNCE_MS: u64 = 3500;
+const ADSP_LOW_VBUS_DEBOUNCE_MS: u64 = 3500;
 /// QCOM coprocessor `PPSMonitorThread` `timer[1]` MOS watchdog guard threshold (ms):
 /// release cleanly to stock just ahead of firmware's `3000 ms` `MOS_TIMEOUT`.
 pub(crate) const QCOM_PPS_MOS_WD_GUARD_MS: u64 = 2600;
@@ -204,6 +209,7 @@ pub(crate) struct ActiveSession {
     pub(crate) last_hard_red_ep_seq: u64,
     pub(crate) zero_ibat_hits: i64,
     pub(crate) pps_zero_ibat_since_ms: u64,
+    pub(crate) cap_invalid_since_ms: u64,
     pub(crate) ladder_dead: bool,
 }
 
@@ -241,6 +247,7 @@ impl ActiveSession {
             last_hard_red_ep_seq: 0,
             zero_ibat_hits: 0,
             pps_zero_ibat_since_ms: 0,
+            cap_invalid_since_ms: 0,
             ladder_dead: false,
         }
     }
@@ -253,6 +260,8 @@ pub(crate) struct AdspAssistSession {
     pub(crate) ceiling: BusMa,
     pub(crate) pacer: ActuatorPacer,
     pub(crate) safety_shadow: KernelSafetyShadowTracker,
+    pub(crate) low_vbus_since_ms: u64,
+    pub(crate) cap_invalid_since_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1201,18 +1210,43 @@ impl ControlEngine {
             (0, 0)
         };
         let pps_55w_unlock_active = self.pps_55w_unlock_active(obs);
-        match cap_for_proto_req(ProtoCapReq {
+        let v_high = self.v_high_ok();
+        let ibat_ibus = self.ibat_ibus();
+        let engaged = self.is_engaged() || self.is_adsp_assist();
+        let is_placeholder = cap_sample_is_placeholder(CapSanityObs {
             chgtype: self.batt.charge_type,
+            v_high_ok: v_high,
+            discharging: self.batt.discharging,
+            engaged,
+            vbus_mv: self.batt.wired_vbus_mv,
+            ibat_ibus_ma: ibat_ibus.0,
             adp_mw: obs.adapter_power,
             cpa_mw: obs.cpa_power,
-            ufcs_cap_max: self.cfg.ufcs_cap_max,
-            pps_cap_max: self.cfg.pps_cap_max,
-            svooc_cap_max: self.cfg.svooc_cap_max,
             adapter_imax,
-            ufcs_base_max,
             pps_55w_unlock_active,
-        }) {
+        });
+        let cap_opt = if is_placeholder {
+            None
+        } else {
+            cap_for_proto_req(ProtoCapReq {
+                chgtype: self.batt.charge_type,
+                adp_mw: obs.adapter_power,
+                cpa_mw: obs.cpa_power,
+                ufcs_cap_max: self.cfg.ufcs_cap_max,
+                pps_cap_max: self.cfg.pps_cap_max,
+                svooc_cap_max: self.cfg.svooc_cap_max,
+                adapter_imax,
+                ufcs_base_max,
+                pps_55w_unlock_active,
+            })
+        };
+        match cap_opt {
             Some(pc) => {
+                if let ChargePhase::Active(a) = &mut self.phase {
+                    a.cap_invalid_since_ms = 0;
+                } else if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+                    adsp.cap_invalid_since_ms = 0;
+                }
                 let prev_cap = self.cap_current;
                 self.cap_current = pc.cap_ma;
                 // When protocol cap rises mid-session (e.g. runtime 55W PPS unlock activating on tick 2
@@ -1248,8 +1282,38 @@ impl ControlEngine {
                 self.cap_valid = true;
             }
             None => {
-                self.cap_current = 0;
-                self.cap_valid = false;
+                // Short-window debounce while remaining on the same HV fast-charge protocol:
+                // hold the prior valid cap across transient `cpa_power=0` / placeholder glitches
+                // (< 3500 ms) instead of instantly destroying `ActiveSession` / `AdspAssistSession`.
+                let same_ct = self.batt.charge_type;
+                let online = self.batt.wired_online == 1;
+                let hold_prior = self.cap_current > 0
+                    && online
+                    && match &mut self.phase {
+                        ChargePhase::Active(a) if a.proto.chgtype() == same_ct && v_high => {
+                            if a.cap_invalid_since_ms == 0 {
+                                a.cap_invalid_since_ms = obs.now_ms;
+                            }
+                            obs.now_ms.saturating_sub(a.cap_invalid_since_ms)
+                                < ACTIVE_CAP_INVALID_DEBOUNCE_MS
+                        }
+                        ChargePhase::AdspVoocAssist(adsp)
+                            if same_ct == FastProto::Svooc.chgtype() && self.cap_current >= 500 =>
+                        {
+                            if adsp.cap_invalid_since_ms == 0 {
+                                adsp.cap_invalid_since_ms = obs.now_ms;
+                            }
+                            obs.now_ms.saturating_sub(adsp.cap_invalid_since_ms)
+                                < ACTIVE_CAP_INVALID_DEBOUNCE_MS
+                        }
+                        _ => false,
+                    };
+                if hold_prior {
+                    self.cap_valid = true;
+                } else {
+                    self.cap_current = 0;
+                    self.cap_valid = false;
+                }
             }
         }
     }
@@ -3089,7 +3153,9 @@ impl ControlEngine {
         let temp = self.batt.batt_temp;
 
         let eff_cap = self.effective_cap_ma();
-        if !self.v_high_ok() || !self.cap_valid || self.cap_current < 500 || eff_cap < 500 {
+        let v_high = self.v_high_ok();
+        let cap_ok = self.cap_valid && self.cap_current >= 500 && eff_cap >= 500;
+        if !cap_ok {
             if self.is_adsp_assist() {
                 Self::log(
                     &mut ev,
@@ -3102,6 +3168,31 @@ impl ControlEngine {
                 self.csv(&mut ev, "ADSP_RELEASE");
             }
             return self.finish_tick(obs, ev, 2000, false);
+        }
+        if !v_high {
+            // While already in `AdspVoocAssist` on `ct == 14`, debounce transient single-tick VBUS
+            // dips (e.g. RMX5200 SOC=1% `vbus=29 mV`) for `ADSP_LOW_VBUS_DEBOUNCE_MS` (3.5s) before
+            // tearing down `pacer`/`thermal`/`safety_shadow`. Protocol switch or unplug releases at once.
+            if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+                if adsp.low_vbus_since_ms == 0 {
+                    adsp.low_vbus_since_ms = now;
+                }
+                if now.saturating_sub(adsp.low_vbus_since_ms) < ADSP_LOW_VBUS_DEBOUNCE_MS {
+                    return self.finish_tick(obs, ev, 1000, false);
+                }
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "ADSP_VOOC_ASSIST release (vbus={} cap_valid={} cap={} eff_cap={})",
+                        self.batt.wired_vbus_mv, self.cap_valid, self.cap_current, eff_cap
+                    ),
+                );
+                self.enter_phase(ChargePhase::Idle, false);
+                self.csv(&mut ev, "ADSP_RELEASE");
+            }
+            return self.finish_tick(obs, ev, 2000, false);
+        } else if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+            adsp.low_vbus_since_ms = 0;
         }
 
         let ks_limit = Self::effective_kernel_safety(FastProto::Svooc, obs);
@@ -3132,6 +3223,8 @@ impl ControlEngine {
                     ceiling: BusMa(0),
                     pacer,
                     safety_shadow: KernelSafetyShadowTracker::default(),
+                    low_vbus_since_ms: 0,
+                    cap_invalid_since_ms: 0,
                 })),
                 false,
             );

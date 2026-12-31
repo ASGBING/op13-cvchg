@@ -7153,40 +7153,46 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
     assert_eq!(rows_on.len(), 1);
     assert!(rows_on[0].note.starts_with("adsp_assist"));
 
-    // Drops to 5V at t=2000ms -> exactly 1 ADSP_RELEASE row with target_ma=0 (no duplicate stock_tail)
-    let out_rel = eng.step_tick(&mk_obs(2000, 14, 5000, 86, 375, 1400));
+    // Single-tick low-VBUS dip at t=2000ms (< 3.5s debounce, e.g. RMX5200 SOC=1% vbus=29mV):
+    // holds AdspVoocAssist without prematurely resetting pacer/thermal.
+    let out_dip = eng.step_tick(&mk_obs(2000, 14, 5000, 86, 375, 1400));
+    assert!(eng.is_adsp_assist(), "transient <3.5s low-VBUS dip must not tear down AdspVoocAssist");
+    assert!(csv_of(&out_dip.events).is_empty());
+
+    // Sustained 5V drop >= 3.5s (t=5500ms) -> exactly 1 ADSP_RELEASE row with target_ma=0 (no duplicate stock_tail)
+    let out_rel = eng.step_tick(&mk_obs(5500, 14, 5000, 86, 375, 1400));
     assert!(!eng.is_adsp_assist());
     let rows_rel = csv_of(&out_rel.events);
     assert_eq!(rows_rel.len(), 1, "release tick must emit exactly 1 row: {:?}", rows_rel);
     assert_eq!(rows_rel[0].note, "ADSP_RELEASE");
     assert_eq!(rows_rel[0].target_ma, 0);
 
-    // Next 4 ticks (4s..10s, dt=2s..8s < 10s, same SOC=86) -> 0 rows
-    for t in [4000u64, 6000, 8000, 10_000] {
+    // Next 4 ticks (7.5s..13.5s, dt=2s..8s < 10s since ADSP_RELEASE, same SOC=86) -> 0 rows
+    for t in [7500u64, 9500, 11_500, 13_500] {
         let out = eng.step_tick(&mk_obs(t, 14, 5000, 86, 370, 1300));
         assert!(csv_of(&out.events).is_empty(), "expected throttle at t={}", t);
     }
 
-    // At t=12_000ms (10s since ADSP_RELEASE) -> 1 `stock_tail` row with target_ma=0
-    let out_10s = eng.step_tick(&mk_obs(12_000, 14, 5000, 86, 365, 1200));
+    // At t=15_500ms (10s since ADSP_RELEASE) -> 1 `stock_tail` row with target_ma=0
+    let out_10s = eng.step_tick(&mk_obs(15_500, 14, 5000, 86, 365, 1200));
     let rows_10s = csv_of(&out_10s.events);
     assert_eq!(rows_10s.len(), 1);
     assert_eq!(rows_10s[0].note, "stock_tail");
     assert_eq!(rows_10s[0].target_ma, 0);
 
-    // At t=14_000ms (only 2s later), SOC increments 86 -> 87 -> immediate `stock_tail` row!
-    let out_soc = eng.step_tick(&mk_obs(14_000, 14, 5000, 87, 362, 1150));
+    // At t=17_500ms (only 2s later), SOC increments 86 -> 87 -> immediate `stock_tail` row!
+    let out_soc = eng.step_tick(&mk_obs(17_500, 14, 5000, 87, 362, 1150));
     let rows_soc = csv_of(&out_soc.events);
     assert_eq!(rows_soc.len(), 1);
     assert_eq!(rows_soc[0].note, "stock_tail");
     assert_eq!(rows_soc[0].soc, 87);
     assert_eq!(rows_soc[0].target_ma, 0);
 
-    // At t=16_000ms (same SOC=87, dt=2s) -> throttled
-    assert!(csv_of(&eng.step_tick(&mk_obs(16_000, 14, 5000, 87, 360, 1100)).events).is_empty());
+    // At t=19_500ms (same SOC=87, dt=2s) -> throttled
+    assert!(csv_of(&eng.step_tick(&mk_obs(19_500, 14, 5000, 87, 360, 1100)).events).is_empty());
 
     // Even if charger switches to DCP(4) 5V during tail, continues to 100%
-    let out_100 = eng.step_tick(&mk_obs(18_000, 4, 5000, 100, 340, 120));
+    let out_100 = eng.step_tick(&mk_obs(21_500, 4, 5000, 100, 340, 120));
     let rows_100 = csv_of(&out_100.events);
     assert_eq!(rows_100.len(), 1);
     assert_eq!(rows_100[0].note, "stock_tail");
@@ -7194,7 +7200,7 @@ fn test_issue16_adsp_5v_tail_temp_holds_pure_dcp_compress_and_webui_csv_read() {
     assert_eq!(rows_100[0].chgtype, 4);
 
     // Unplug exits cleanly with 0 trailing CSV rows
-    let mut unplug = mk_obs(20_000, 0, 0, 100, 340, 0);
+    let mut unplug = mk_obs(23_500, 0, 0, 100, 340, 0);
     unplug.usb_online = Some(false);
     unplug.batt.as_mut().unwrap().wired_online = 0;
     let out_unplug = eng.step_tick(&unplug);
@@ -8405,6 +8411,170 @@ fn test_freeze_frame_guards_hard_red_cv_down_neg_integral_and_bounded_stale_prob
     let mut cv_warn = VoltageCvVoter::default();
     let pw = step_cv(&mut cv_warn, &g_warn, eff.warn, 7_000, 3000);
     assert_eq!(pw.target_current.0, 3000, "stale gauge at vbat >= eff.warn must NEVER blind-probe");
+}
+
+#[test]
+fn test_cap_sanity_placeholders_debounce_adsp_vbus_and_thermal_clamp_safety() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs, TfgGuardState, TfgStat};
+    use crate::power::{cap_sample_is_placeholder, CapSanityObs};
+
+    // 1. CapSanity unit checks:
+    //    - <=10W placeholder rejected unconditionally under HV direct charge (even at low CV current!)
+    assert!(cap_sample_is_placeholder(CapSanityObs {
+        chgtype: 15, v_high_ok: true, discharging: false, engaged: false,
+        vbus_mv: 9116, ibat_ibus_ma: 800, adp_mw: 100_000, cpa_mw: 10_000,
+        adapter_imax: 9100, pps_55w_unlock_active: false,
+    }));
+    //    - Idle->ENGAGE contradicts 32W live HV load vs 15W stale report -> rejected
+    assert!(cap_sample_is_placeholder(CapSanityObs {
+        chgtype: 15, v_high_ok: true, discharging: false, engaged: false,
+        vbus_mv: 9116, ibat_ibus_ma: 3531, adp_mw: 100_000, cpa_mw: 15_000,
+        adapter_imax: 9100, pps_55w_unlock_active: false,
+    }));
+    //    - Active legitimate mid-session adapter thermal derate (100W->45W, ADAPTER_IMAX 9100->5000
+    //      while force_active=1 still holds 8500mA) MUST NOT be blocked!
+    assert!(!cap_sample_is_placeholder(CapSanityObs {
+        chgtype: 15, v_high_ok: true, discharging: false, engaged: true,
+        vbus_mv: 9100, ibat_ibus_ma: 8500, adp_mw: 100_000, cpa_mw: 45_000,
+        adapter_imax: 5000, pps_55w_unlock_active: false,
+    }));
+    //    - Active extreme placeholder (adapter_imax=500 while ibat_ibus=3500) IS rejected
+    assert!(cap_sample_is_placeholder(CapSanityObs {
+        chgtype: 15, v_high_ok: true, discharging: false, engaged: true,
+        vbus_mv: 9100, ibat_ibus_ma: 3500, adp_mw: 100_000, cpa_mw: 100_000,
+        adapter_imax: 500, pps_55w_unlock_active: false,
+    }));
+
+    // 2. End-to-end PLC110-1458 scenario: Idle refuses ENGAGE on cpa_power=10000 (no 909mA lock!),
+    //    engages once cpa_power=100000, rides through transient cpa_power=0 (<3.5s) without tearing
+    //    down ActiveSession, and releases cleanly once invalid persists >= 3.5s.
+    let pol = DevicePolicy::op13_baseline();
+    let cfg = Config::default_for(&pol);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng, _) = ControlEngine::new(cfg.clone(), pol.clone(), caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(210),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_ufcs = |now_ms: u64, cpa_mw: i64, adp_mw: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: adp_mw,
+        cpa_power: cpa_mw,
+        adapter_imax: 9100,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9116,
+            ui_soc: 69,
+            vbat_mv: 4500,
+            ibat_ma: ibat,
+            batt_temp: 210,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng.step_tick(&mk_ufcs(1_000, 10_000, 100_000, 3531));
+    assert!(!eng.is_engaged(), "Idle must refuse ENGAGE on 10000 mW placeholder (no 909mA lock)");
+    let _ = eng.step_tick(&mk_ufcs(2_000, 100_000, 100_000, 3531));
+    assert!(eng.is_engaged());
+    assert!(eng.effective_cap_ma() >= 9000);
+    // Transient cpa_power=0 at 3000ms and 5000ms (< 3500ms) holds prior cap & ActiveSession
+    let _ = eng.step_tick(&mk_ufcs(3_000, 0, 100_000, 3531));
+    let _ = eng.step_tick(&mk_ufcs(5_000, 0, 100_000, 3531));
+    assert!(eng.is_engaged(), "transient <3.5s cpa_power=0 must not destroy ActiveSession");
+    assert!(eng.effective_cap_ma() >= 9000);
+    // Recovery at 6000ms resets debounce timer
+    let _ = eng.step_tick(&mk_ufcs(6_000, 100_000, 100_000, 3531));
+    assert!(eng.is_engaged());
+    // Sustained cpa_power=0 for >= 3500ms releases cleanly
+    let _ = eng.step_tick(&mk_ufcs(7_000, 0, 100_000, 3531));
+    let _ = eng.step_tick(&mk_ufcs(10_500, 0, 100_000, 3531));
+    assert!(!eng.is_engaged(), "sustained >=3.5s cpa_power=0 must release to stock");
+
+    // 3. Thermal clamp safety: both `ThermalState::anchor_for_drop` (cap < floor) and
+    //    `TfgGuardState::step` (0 < cap < 300) MUST NOT panic!
+    let (mut eng_c, _) = ControlEngine::new(cfg.clone(), pol.clone(), caps, true);
+    let _ = eng_c.init_session(&StartupObs {
+        now_ms: 500, dry_run: false, cvchg_loaded: true, init_temp: Some(455),
+        ht_hold_exists: false, plc_on: false, plc_status: "0".to_string(),
+        warm_stat: None, svooc_stat: None,
+    });
+    let mut obs_hi = mk_ufcs(1_000, 100_000, 100_000, 2000);
+    obs_hi.batt.as_mut().unwrap().batt_temp = 455;
+    obs_hi.batt.as_mut().unwrap().ui_soc = 90;
+    let _ = eng_c.step_tick(&obs_hi);
+    // Drop cap below default derate_floor_ma (910) via ufcs_base_max=800 while temp >= target+2
+    let mut obs_lo = obs_hi.clone();
+    obs_lo.now_ms = 2_000;
+    obs_lo.ufcs_base_max = 800;
+    let _ = eng_c.step_tick(&obs_lo); // must not panic in anchor_for_drop
+
+    // TfgGuardState::step with 0 < cap < 300 (e.g. 227 mA) and hot T_FG (75.0C) must not panic
+    let mut tfg = TfgGuardState::default();
+    let res = tfg.step(
+        Some(TfgStat { ok: true, temp_01c: Temp01C(750), seq: 1 }),
+        BusMa(227),
+        BusMa(910),
+        1_000,
+    );
+    assert_eq!(res, Some(BusMa(227)));
+    let res2 = tfg.step(
+        Some(TfgStat { ok: true, temp_01c: Temp01C(760), seq: 2 }),
+        BusMa(227),
+        BusMa(910),
+        2_000,
+    );
+    assert_eq!(res2, Some(BusMa(227)));
+
+    // 4. RMX5200-class single-tick ADSP_VOOC_ASSIST vbus=29mV glitch does NOT release
+    let mut pol_adsp = DevicePolicy::op13_baseline();
+    pol_adsp.soccp_support = true;
+    let cfg_adsp = Config::default_for(&pol_adsp);
+    let caps_adsp = PlatformCaps {
+        has_vooc_curr: true,
+        has_cool_down: true,
+        ap_voocphy_known_adsp: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng_a, _) = ControlEngine::new(cfg_adsp, pol_adsp, caps_adsp, true);
+    let mk_adsp = |now_ms: u64, vbus: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: 1,
+            vbat_mv: 3879,
+            ibat_ma: 3682,
+            batt_temp: 210,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_a.step_tick(&mk_adsp(1_000, 7823));
+    assert!(eng_a.is_adsp_assist());
+    let _ = eng_a.step_tick(&mk_adsp(2_000, 29)); // single-tick vbus=29mV glitch
+    assert!(eng_a.is_adsp_assist(), "single-tick vbus=29mV must not drop AdspVoocAssist");
+    let out_rec = eng_a.step_tick(&mk_adsp(3_000, 7381));
+    assert!(eng_a.is_adsp_assist());
+    assert!(matches!(out_rec.hw.control, ControlOut::AdspAssist { .. }));
 }
 
 #[test]
