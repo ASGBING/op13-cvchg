@@ -87,7 +87,12 @@ pub(crate) fn post_timer_reset_target(
     ceiling: BusMa,
 ) -> BusMa {
     let reclamp = if !discharging && post_ibus.0 > 0 {
-        (post_ibus.0 + ramp_coarse_ma.max(500)).max(2000)
+        let boost = if ramp_coarse_ma == 0 {
+            100
+        } else {
+            ramp_coarse_ma.max(500)
+        };
+        (post_ibus.0 + boost).max(2000)
     } else {
         2000
     };
@@ -2775,7 +2780,7 @@ impl ControlEngine {
             None => ctx.ceiling,
         };
         let (vbus_warn, _) = self.policy.cp_vbus_headroom_bounds();
-        let (cur_tgt, soft_cap_ma, calm_active, trip_armed) = self
+        let (cur_tgt, soft_cap_ma, calm_active, trip_armed, high_r_mode, gauge_slow_mode) = self
             .active()
             .map(|a| {
                 (
@@ -2783,9 +2788,11 @@ impl ControlEngine {
                     a.cv.ov_soft_cap.map(|c| c.0),
                     a.cv.calm_active(now),
                     a.cv.hw_trip.is_armed(),
+                    a.cv.dcir.high_r_mode,
+                    a.gauge.slow_mode,
                 )
             })
-            .unwrap_or((0, None, false, false));
+            .unwrap_or((0, None, false, false, false, false));
         let vbus_hold_raise = trip_armed
             || (ctx.v_high
                 && !self.batt.discharging
@@ -2803,8 +2810,22 @@ impl ControlEngine {
             || ctx.kernel_safety.is_some_and(|k| k.0 < req)
             || ctx.tfg_protect.is_some_and(|t| t.0 < req)
             || raise_limited_below_req;
+        // Pause the 40s failure countdown ONLY when controller slow-ramp mode is active
+        // (`RAMP_COARSE_MA=0/<300`, `high_r_mode`, `cool_mode`, or `gauge.slow_mode`), `cur_tgt < req`,
+        // AND live current tracks `cur_tgt` within 250 mA (proving the adapter is following our slow
+        // ramp rather than refusing current under high-SOC `lead_headroom`). Hard-capped at 180s.
+        let slow_ramp_mode = self.cfg.ramp_coarse_ma == 0
+            || self.cfg.ramp_coarse_ma < 300
+            || high_r_mode
+            || self.session.cool_mode_active
+            || gauge_slow_mode;
+        let slow_ramp_pause = slow_ramp_mode
+            && cur_tgt < req
+            && !self.batt.discharging
+            && ctx.v_high
+            && ctx.ibat_ibus.0 >= cur_tgt.saturating_sub(TrVerify::SLOW_RAMP_TRACK_MARGIN_MA);
         let proto_ct = ctx.proto.chgtype();
-        match v.step(now, ctx.ibat_ibus, own_limited) {
+        match v.step(now, ctx.ibat_ibus, own_limited, slow_ramp_pause) {
             TrVerifyOutcome::Pending => {
                 if let Some(a) = self.active_mut() {
                     a.tr_verify = Some(v);

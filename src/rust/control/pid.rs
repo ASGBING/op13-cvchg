@@ -912,7 +912,8 @@ impl VoltageCvVoter {
                 }
             } else {
                 let dv_room = (eff.setpoint - eff_dv_dead) - v_pred;
-                let deep_cc = v_pred < eff.warn - 80
+                let deep_cc = inp.cfg.ramp_coarse_ma > 0
+                    && v_pred < eff.warn - 80
                     && (inp.soc < 75 || (inp.led_on && inp.soc < 80))
                     && !self.dcir.high_r_mode
                     && !inp.cool_mode
@@ -921,9 +922,9 @@ impl VoltageCvVoter {
 
                 let (fresh_ok, min_interval_ms, dv_budget, max_step) = if deep_cc {
                     let cc_max = if inp.proto == FastProto::Pps {
-                        (inp.cfg.ramp_coarse_ma * 2).min(1000)
+                        (inp.cfg.ramp_coarse_ma * 2).min(1000).max(fine_step)
                     } else {
-                        inp.cfg.ramp_coarse_ma.max(300)
+                        inp.cfg.ramp_coarse_ma.max(fine_step)
                     };
                     let iv = if inp.proto == FastProto::Pps { 1000 } else { 0 };
                     (true, iv, (dv_room * 55 / 100).clamp(15, 75), cc_max)
@@ -949,7 +950,7 @@ impl VoltageCvVoter {
                     || now.saturating_sub(self.last_raise_ms) >= min_interval_ms;
 
                 if fresh_ok && interval_ok {
-                    let mut step = ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step);
+                    let mut step = ((dv_budget * 1000) / r_bus).clamp(fine_step, max_step.max(fine_step));
                     if let Some(lh) = lead_headroom {
                         step = step.min(lh);
                     }

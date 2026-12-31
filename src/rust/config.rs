@@ -1216,7 +1216,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # TIMER_RESET_VBAT_MARGIN={timer_reset_vbat_margin}\n\
          \n\
          # ---- 深度恒流粗调爬升 ----\n\
-         # 端压远低于预警区且未触发高内阻/低温限制时走物理前馈粗调爬升（步长上限 RAMP_COARSE_MA，0=仅细步）。\n\
+         # 端压远低于预警区且未触发高内阻/低温限制时走深度恒流粗调爬升（步长上限 RAMP_COARSE_MA，0=关闭深度粗调）。\n\
          # RAMP_COARSE_MA={ramp_coarse_ma}\n\
          \n\
          # ---- 满充终止、底层采样频率与拓扑 ----\n\

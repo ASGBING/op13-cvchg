@@ -1107,6 +1107,9 @@ pub(crate) enum TrVerifyOutcome {
 pub(crate) struct TrVerify {
     pub(crate) pre_peak_ibus: BusMa,
     pub(crate) started_ms: u64,
+    /// Cumulative recovery elapsed time (ms) while NOT paused for controller-limited slow ramp.
+    pub(crate) active_recovery_ms: u64,
+    pub(crate) last_step_ms: u64,
     pub(crate) recovered_at_ms: Option<u64>,
     pub(crate) relapse_hits: u8,
 }
@@ -1116,6 +1119,11 @@ impl TrVerify {
     /// `!v_high` or `discharging` samples (e.g. UFCS `mmi_chg=0->1` CP startup) do not cancel verification.
     pub(crate) const STARTUP_GRACE_MS: u64 = 8_000;
     pub(crate) const RECOVERY_TIMEOUT_MS: u64 = 40_000;
+    /// Hard total ceiling (ms) during slow-ramp pause so `TrVerify` can never remain `Pending` indefinitely.
+    pub(crate) const MAX_RECOVERY_TOTAL_MS: u64 = 180_000;
+    /// Live current must track `cur_tgt` within this margin (mA) to qualify for slow-ramp pause;
+    /// ensures a genuinely throttled adapter under high-SOC `lead_headroom` still trips `no_recovery_40s`.
+    pub(crate) const SLOW_RAMP_TRACK_MARGIN_MA: i64 = 250;
     pub(crate) const HOLD_OK_MS: u64 = 60_000;
     pub(crate) const RELAPSE_DEBOUNCE_TICKS: u8 = 3;
 
@@ -1123,6 +1131,8 @@ impl TrVerify {
         Self {
             pre_peak_ibus,
             started_ms,
+            active_recovery_ms: 0,
+            last_step_ms: started_ms,
             recovered_at_ms: None,
             relapse_hits: 0,
         }
@@ -1137,7 +1147,17 @@ impl TrVerify {
             && now_ms.saturating_sub(self.started_ms) < Self::STARTUP_GRACE_MS
     }
 
-    pub(crate) fn step(&mut self, now_ms: u64, cur_ibus: BusMa, own_limited: bool) -> TrVerifyOutcome {
+    pub(crate) fn step(
+        &mut self,
+        now_ms: u64,
+        cur_ibus: BusMa,
+        own_limited: bool,
+        slow_ramp_pause: bool,
+    ) -> TrVerifyOutcome {
+        let dt = now_ms.saturating_sub(self.last_step_ms);
+        if now_ms > self.last_step_ms {
+            self.last_step_ms = now_ms;
+        }
         if own_limited {
             return TrVerifyOutcome::Cancelled;
         }
@@ -1148,10 +1168,18 @@ impl TrVerify {
                     self.recovered_at_ms = Some(now_ms);
                     self.relapse_hits = 0;
                     TrVerifyOutcome::Pending
-                } else if now_ms.saturating_sub(self.started_ms) >= Self::RECOVERY_TIMEOUT_MS {
-                    TrVerifyOutcome::LatchFailed("no_recovery_40s")
                 } else {
-                    TrVerifyOutcome::Pending
+                    if !slow_ramp_pause {
+                        self.active_recovery_ms = self.active_recovery_ms.saturating_add(dt);
+                    }
+                    if self.active_recovery_ms >= Self::RECOVERY_TIMEOUT_MS {
+                        TrVerifyOutcome::LatchFailed("no_recovery_40s")
+                    } else if now_ms.saturating_sub(self.started_ms) >= Self::MAX_RECOVERY_TOTAL_MS
+                    {
+                        TrVerifyOutcome::Cancelled
+                    } else {
+                        TrVerifyOutcome::Pending
+                    }
                 }
             }
             Some(rec_ms) => {

@@ -4706,26 +4706,33 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     let mut v_norec = TrVerify::new(BusMa(9000), 1000);
     assert!(v_norec.in_startup_grace(8_999));
     assert!(!v_norec.in_startup_grace(9_000));
-    assert_eq!(v_norec.step(39_000, BusMa(7200), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_norec.step(41_000, BusMa(7200), false), TrVerifyOutcome::LatchFailed("no_recovery_40s"));
+    assert_eq!(v_norec.step(39_000, BusMa(7200), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_norec.step(41_000, BusMa(7200), false, false), TrVerifyOutcome::LatchFailed("no_recovery_40s"));
 
     let mut v_rel = TrVerify::new(BusMa(9000), 1000);
-    assert_eq!(v_rel.step(15_000, BusMa(8500), false), TrVerifyOutcome::Pending);
+    assert_eq!(v_rel.step(15_000, BusMa(8500), false, false), TrVerifyOutcome::Pending);
     assert!(!v_rel.in_startup_grace(15_000));
-    assert_eq!(v_rel.step(20_000, BusMa(7200), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_rel.step(21_000, BusMa(7200), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_rel.step(22_000, BusMa(8500), false), TrVerifyOutcome::Pending); // glitch cleared
-    assert_eq!(v_rel.step(30_000, BusMa(7200), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_rel.step(31_000, BusMa(7200), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_rel.step(32_000, BusMa(7200), false), TrVerifyOutcome::LatchFailed("relapse_under_60s"));
+    assert_eq!(v_rel.step(20_000, BusMa(7200), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_rel.step(21_000, BusMa(7200), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_rel.step(22_000, BusMa(8500), false, false), TrVerifyOutcome::Pending); // glitch cleared
+    assert_eq!(v_rel.step(30_000, BusMa(7200), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_rel.step(31_000, BusMa(7200), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_rel.step(32_000, BusMa(7200), false, false), TrVerifyOutcome::LatchFailed("relapse_under_60s"));
 
     let mut v_cancel = TrVerify::new(BusMa(9000), 1000);
-    assert_eq!(v_cancel.step(10_000, BusMa(6000), true), TrVerifyOutcome::Cancelled);
+    assert_eq!(v_cancel.step(10_000, BusMa(6000), true, false), TrVerifyOutcome::Cancelled);
 
     let mut v_ok = TrVerify::new(BusMa(9000), 1000);
-    assert_eq!(v_ok.step(15_000, BusMa(8100), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_ok.step(74_000, BusMa(8900), false), TrVerifyOutcome::Pending);
-    assert_eq!(v_ok.step(75_000, BusMa(8900), false), TrVerifyOutcome::Passed);
+    assert_eq!(v_ok.step(15_000, BusMa(8100), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_ok.step(74_000, BusMa(8900), false, false), TrVerifyOutcome::Pending);
+    assert_eq!(v_ok.step(75_000, BusMa(8900), false, false), TrVerifyOutcome::Passed);
+
+    // Slow-ramp pause suspends 40s countdown while controller ramps slowly, with 180s total cap -> Cancelled
+    let mut v_slow = TrVerify::new(BusMa(9000), 1000);
+    assert_eq!(v_slow.step(55_000, BusMa(5000), false, true), TrVerifyOutcome::Pending);
+    assert_eq!(v_slow.active_recovery_ms, 0);
+    assert_eq!(v_slow.step(180_999, BusMa(7500), false, true), TrVerifyOutcome::Pending);
+    assert_eq!(v_slow.step(181_000, BusMa(7500), false, true), TrVerifyOutcome::Cancelled);
 
     let (base, mut env) = make_temp_env("svooc_vooc_disable_tr");
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
@@ -8723,6 +8730,206 @@ fn test_tr_qc_exit_offline_failsafe_recovery_and_proto_switch_ovp_retention() {
     let mut unplug = mk_u(45_000, 0, 0, 0, 4490, 0);
     unplug.usb_online = Some(false);
     assert_eq!(eng_fs.step_tick(&unplug).exit_code, Some(0));
+}
+
+#[test]
+fn test_ramp_coarse_zero_and_low_bounds_no_panic_post_tr_and_tr_verify_slow_ramp() {
+    use crate::control::{ControlEngine, StartupObs};
+
+    let pol = DevicePolicy::op13_baseline();
+    let eff_pps = compute_eff_thresholds(&Config::default_for(&pol), 8);
+    let eff_ufcs = compute_eff_thresholds(&Config::default_for(&pol), 15);
+
+    // 1. RAMP_COARSE_MA in 0..=12 on PPS MUST NOT panic on `clamp(fine_step=25, max_step)`!
+    //    `0` disables `deep_cc` (falls through to regular fresh-gated ramp <= 300 mA);
+    //    `1..=12` clamps safely to >= fine_step (25 mA); `150` on UFCS caps at 150 (not 300).
+    for rcm in [0i64, 1, 10, 12, 50, 150] {
+        let mut cfg = Config::default_for(&pol);
+        cfg.ramp_coarse_ma = rcm;
+        let mut g = GaugeTracker::default();
+        g.update_sample(CellMv(3900), CellMa(1800), CellSeries::S2, true, 1_000);
+        g.update_sample(CellMv(3910), CellMa(1900), CellSeries::S2, true, 2_000);
+        let mut cv_p = VoltageCvVoter::default();
+        let out_p = cv_p.step(&CvInput {
+            cfg: &cfg,
+            eff: &eff_pps,
+            gauge: &g,
+            proto: FastProto::Pps,
+            has_ufcs_pr: false,
+            pacer_step_ma: 50,
+            series: CellSeries::S2,
+            vbat: CellMv(3910),
+            vbus_mv: 8500,
+            vbus_warn_mv: 9780,
+            ibat_ibus: BusMa(1900),
+            soc: 30,
+            discharging: false,
+            v_high_ok: true,
+            led_on: false,
+            cap: BusMa(5000),
+            tfg_protect: None,
+            thermal_ceil: BusMa(5000),
+            kernel_safety: None,
+            now_ms: 2_000,
+            dt_ms: 1000,
+            target: BusMa(1900),
+            last_written: BusMa(1900),
+            cool_mode: false,
+        });
+        assert!(out_p.target_current.0 > 1900, "PPS ramp_coarse_ma={} must step cleanly without panic", rcm);
+        if rcm == 0 {
+            // deep_cc disabled -> regular ramp caps at <= 300mA and requires fresh gauge (no unfresh jump)
+            assert!(out_p.target_current.0 <= 2200);
+            g.update_sample(CellMv(3910), CellMa(1900), CellSeries::S2, true, 3_000); // unfresh
+            let out_unfresh = cv_p.step(&CvInput {
+                cfg: &cfg,
+                eff: &eff_pps,
+                gauge: &g,
+                proto: FastProto::Pps,
+                has_ufcs_pr: false,
+                pacer_step_ma: 50,
+                series: CellSeries::S2,
+                vbat: CellMv(3910),
+                vbus_mv: 8500,
+                vbus_warn_mv: 9780,
+                ibat_ibus: BusMa(1900),
+                soc: 30,
+                discharging: false,
+                v_high_ok: true,
+                led_on: false,
+                cap: BusMa(5000),
+                tfg_protect: None,
+                thermal_ceil: BusMa(5000),
+                kernel_safety: None,
+                now_ms: 3_000,
+                dt_ms: 1000,
+                target: out_p.target_current,
+                last_written: out_p.target_current,
+                cool_mode: false,
+            });
+            assert_eq!(out_unfresh.target_current, out_p.target_current, "RAMP_COARSE_MA=0 must disable deep_cc unfresh bypass");
+        }
+        if rcm == 150 {
+            let mut cv_u = VoltageCvVoter::default();
+            let mut gu = GaugeTracker::default();
+            gu.update_sample(CellMv(3900), CellMa(2000), CellSeries::S2, true, 1_000);
+            gu.update_sample(CellMv(3910), CellMa(2100), CellSeries::S2, true, 2_000);
+            let out_u = cv_u.step(&CvInput {
+                cfg: &cfg,
+                eff: &eff_ufcs,
+                gauge: &gu,
+                proto: FastProto::Ufcs,
+                has_ufcs_pr: false,
+                pacer_step_ma: 50,
+                series: CellSeries::S2,
+                vbat: CellMv(3910),
+                vbus_mv: 8500,
+                vbus_warn_mv: 9780,
+                ibat_ibus: BusMa(2100),
+                soc: 30,
+                discharging: false,
+                v_high_ok: true,
+                led_on: false,
+                cap: BusMa(9100),
+                tfg_protect: None,
+                thermal_ceil: BusMa(9100),
+                kernel_safety: None,
+                now_ms: 2_000,
+                dt_ms: 1000,
+                target: BusMa(2100),
+                last_written: BusMa(2100),
+                cool_mode: false,
+            });
+            assert_eq!(out_u.target_current.0, 2250, "UFCS ramp_coarse_ma=150 must cap at +150mA (not forced 300mA)");
+        }
+    }
+
+    // 2. post_timer_reset_target respects RAMP_COARSE_MA=0 (+100mA margin instead of +500mA)
+    assert_eq!(
+        post_timer_reset_target(BusMa(9100), BusMa(3000), false, 0, BusMa(9100), BusMa(9100)),
+        BusMa(3100)
+    );
+    assert_eq!(
+        post_timer_reset_target(BusMa(9100), BusMa(3000), false, 500, BusMa(9100), BusMa(9100)),
+        BusMa(3500)
+    );
+
+    // 3. TrVerify with RAMP_COARSE_MA=0:
+    //    (a) Adapter faithfully follows slow ramp past 40s -> does NOT falsely TR_LATCH; passes after recovery!
+    //    (b) High-SOC adapter truly throttled at 4500mA while lead_headroom caps target at 5100mA
+    //        (cur_tgt - cur_ibus = 600 > 250) -> does NOT pause 40s timer -> accurately latches TR_LATCH!
+    let mut cfg0 = Config::default_for(&pol);
+    cfg0.ramp_coarse_ma = 0;
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        ..PlatformCaps::default()
+    };
+    let (mut eng_ok, _) = ControlEngine::new(cfg0.clone(), pol.clone(), caps, true);
+    let _ = eng_ok.init_session(&StartupObs {
+        now_ms: 500, dry_run: false, cvchg_loaded: true, init_temp: Some(300),
+        ht_hold_exists: false, plc_on: false, plc_status: "0".to_string(),
+        warm_stat: None, svooc_stat: None,
+    });
+    let mk_u = |now_ms: u64, soc: i64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9000,
+            ui_soc: soc,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 300,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    for s in 1..=25u64 {
+        let _ = eng_ok.step_tick(&mk_u(s * 1000, 40, 4100 + (s % 2) as i64, 9000));
+    }
+    let _ = eng_ok.finish_timer_reset(
+        Some(BatteryLog {
+            charge_type: 15, wired_online: 1, wired_vbus_mv: 8500,
+            ui_soc: 40, vbat_mv: 4100, ibat_ma: 2000, batt_temp: 300, ..Default::default()
+        }),
+        100_000, true, 2000, 3, true,
+    );
+    // Simulate 50s of slow ramp (4s gauge updates -> +300mA every 4s) where adapter tracks cur_tgt closely
+    for i in 1..=13u64 {
+        let ts = 100_000 + i * 4_000;
+        let cur_t = eng_ok.target_ma();
+        let _ = eng_ok.step_tick(&mk_u(ts, 40, 4100 + (i % 2) as i64 * 2, cur_t.saturating_sub(50)));
+    }
+    assert!(
+        !eng_ok.session.is_tr_latched(FastProto::Ufcs),
+        "RAMP_COARSE_MA=0 slow ramp tracking target must NOT falsely latch TR_LATCH at >40s"
+    );
+
+    // (b) High-SOC (soc=70, lead_headroom active) adapter genuinely throttled at 4500mA:
+    //     target climbs to ~5100mA (cur_tgt - cur_ibus = 600 > 250) -> MUST NOT pause -> TR_LATCH!
+    let (mut eng_fail, _) = ControlEngine::new(cfg0, pol, caps, true);
+    for s in 1..=25u64 {
+        let _ = eng_fail.step_tick(&mk_u(s * 1000, 70, 4200 + (s % 2) as i64, 9000));
+    }
+    let _ = eng_fail.finish_timer_reset(
+        Some(BatteryLog {
+            charge_type: 15, wired_online: 1, wired_vbus_mv: 8500,
+            ui_soc: 70, vbat_mv: 4200, ibat_ma: 4500, batt_temp: 300, ..Default::default()
+        }),
+        100_000, true, 2000, 3, true,
+    );
+    for s in 1..=55u64 {
+        let _ = eng_fail.step_tick(&mk_u(100_000 + s * 1000, 70, 4200 + (s % 2) as i64, 4500));
+    }
+    assert!(
+        eng_fail.session.is_tr_latched(FastProto::Ufcs),
+        "high-SOC throttled adapter under RAMP_COARSE_MA=0 (cur_tgt - cur_ibus > 250) must still latch TR_LATCH"
+    );
 }
 
 #[test]
