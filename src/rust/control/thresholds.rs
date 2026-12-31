@@ -604,13 +604,17 @@ fn is_kernel_safety_voter(client: &str) -> bool {
             | "PPS_IBAT_ABNOR_VOTER"
             | "VBUS_ADJ_RETRY_VOTER"
             | "SVOOC_CURR_OCP_VOTER"
+            | "DUAL_CELLS_PROTECTION_VOTER"
     ) || client.contains("SUB_BTB")
         || client.contains("OCPB")
 }
 
 /// Parse OEM hardware/connector thermal safety voters from `<UFCS|PPS|VOOC>_CURR/status`.
 /// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, `ADAPTER_IMAX_VOTER`,
-///   `BASE_MAX_VOTER`, and `PR_ADAPTER_LIMIT_VOTER` (handled by `power.rs`).
+///   `BASE_MAX_VOTER`, and `PR_ADAPTER_LIMIT_VOTER` (handled by `sys.rs::parse_ufcs_cap_voters`
+///   & `device.rs`). `PR_VOTER` is intentionally NOT treated as a safety fault voter: in OEM
+///   `.ko` (`ufcs_pr_handle_rising`), it votes a sticky rising-plateau `adapter_ibus` on
+///   `UFCS_CURR` that never clears mid-session (PDO hard-stop uses `UFCS_DISABLE`, not `UFCS_CURR`).
 /// - Ignores non-safety voters (`COOL_DOWN`, `SKIN`, `STEP`, `STRATEGY`, etc.) and `en=0` votes.
 /// - Treats `en=1 && v == 0` as a hard stop (`limit = BusMa(0)`, `hard_stop = true`).
 /// - Fails open on malformed lines (counts `malformed_lines` without freezing charging).

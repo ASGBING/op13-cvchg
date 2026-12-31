@@ -166,6 +166,22 @@ impl OemPpsKernelModel {
         if self.exited_unrecoverable {
             return PpsKernelEvent::IbatOverVbusMinUnrecoverable;
         }
+        // Mirror `oplus_pps_gauge_update_work` recovery (`J07`): runs independently of monitor
+        // stepping/undercurrent early returns; `ibat < 601 mA` resets counter to 0, and voter
+        // clears only on the 4th consecutive qualifying check (`old_cnt >= 3` before increment).
+        if self.ibat_abnor_active {
+            if ibat_cell_ma >= 601 {
+                if self.abnor_recover_cnt >= 3 {
+                    self.ibat_abnor_active = false;
+                    self.abnor_cnt = 0;
+                    self.abnor_recover_cnt = 0;
+                } else {
+                    self.abnor_recover_cnt = self.abnor_recover_cnt.saturating_add(1);
+                }
+            } else {
+                self.abnor_recover_cnt = 0;
+            }
+        }
         let cp_ratio: i64 = match self.series {
             CellSeries::S1 => 2,
             CellSeries::S2 => 1,
@@ -232,14 +248,6 @@ impl OemPpsKernelModel {
             self.abnor_cnt = 0;
         }
 
-        if self.ibat_abnor_active && ibat_cell_ma >= 601 {
-            self.abnor_recover_cnt = self.abnor_recover_cnt.saturating_add(1);
-            if self.abnor_recover_cnt >= 3 {
-                self.ibat_abnor_active = false;
-                self.abnor_cnt = 0;
-            }
-        }
-
         // Check `req_vbus < vbus_min`: flips `[0xbf9] = 1` on 1st tick, exits on 6th tick (`old_cnt >= 5`).
         if self.req_vbus_mv < vbus_min_mv {
             self.req_vbus_mv = vbus_min_mv;
@@ -269,39 +277,52 @@ pub(crate) enum CoprocFault {
     MosTimeout,
 }
 
+/// Firmware-verified `VOOC OCP #2` margin & floor-guard variant (`N10/N12`):
+/// - `Standard300`: RV32 SOCCP (`PLK110/PYB110`) and 6.6 Hexagon ADSP (`PJZ110/PKR110`),
+///   `ibat > expect + 300 mA` with no minimum current guard.
+/// - `Legacy400Min2000`: legacy Hexagon ADSP (`PJD110`),
+///   `ibat > expect + 400 mA && ibat > 2000 mA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoprocOcp2Rule {
+    Standard300,
+    Legacy400Min2000,
+}
+
 /// Binary-faithful QCOM ADSP/SOCCP `VoocMonitorThread` & `PPSMonitorThread` + AP BTB monitor.
 /// Specifically preserves the non-resetting cumulative `OCP #2` (16th tick), non-resetting `ov2`
 /// (6th tick), `6000 ms` AP slot, ceiling `VOOC_CURR`, `8`-tick AP BTB, and flag-only `>79°C` QCOM BTB.
 #[derive(Clone, Debug)]
 pub(crate) struct OemCoprocAndBtbModel {
-    pub(super) is_soccp: bool,
+    pub(super) ocp2_rule: CoprocOcp2Rule,
     pub(super) table_type: u32,
     pub(super) sw_ov2_mv: i64,
     pub(super) ap_voted_ma: i64,
     pub(super) active_expect_ma: i64,
+    pub(super) pre_curr_ma: Option<i64>,
+    pub(super) max_curr_ma: Option<i64>,
     pub(super) last_ap_poll_ms: u64,
     pub(super) ocp2_rem: u8,
     pub(super) ocp3_hits: u8,
     pub(super) ov2_hits: u8,
-    pub(super) soc_ratchet_ma: Option<i64>,
     pub(super) ap_btb_hits: u8,
     pub(super) coproc_btb_flag: bool,
     pub(super) mos_zero_since_ms: Option<u64>,
 }
 
 impl OemCoprocAndBtbModel {
-    pub(crate) fn new(is_soccp: bool, table_type: u32, sw_ov2_mv: i64) -> Self {
+    pub(crate) fn new(ocp2_rule: CoprocOcp2Rule, table_type: u32, sw_ov2_mv: i64) -> Self {
         Self {
-            is_soccp,
+            ocp2_rule,
             table_type,
             sw_ov2_mv,
             ap_voted_ma: 0,
             active_expect_ma: 0,
+            pre_curr_ma: None,
+            max_curr_ma: None,
             last_ap_poll_ms: 0,
             ocp2_rem: OEM_COPROC_OCP2_INIT,
             ocp3_hits: 0,
             ov2_hits: 0,
-            soc_ratchet_ma: None,
             ap_btb_hits: 0,
             coproc_btb_flag: false,
             mos_zero_since_ms: None,
@@ -318,32 +339,55 @@ impl OemCoprocAndBtbModel {
         q
     }
 
-    /// `VoocMonitorThread` `timer[0]` (`6000 ms`) AP poll + `76%->3A / 86%->2A` monotonic SOC ratchet.
+    /// `VoocMonitorThread` `timer[0]` (`6000 ms`) AP poll + firmware-faithful `N15` `76%/86%` ratchet:
+    /// `a2 = min(pre, exp) -> exp; pre = max(a2, floor); if a2 <= floor { max_curr = min(max_curr, floor) }`.
     pub(crate) fn poll_ap_level(&mut self, now_ms: u64, soc: i64) -> i64 {
-        if soc >= 86 {
-            self.soc_ratchet_ma = Some(self.soc_ratchet_ma.map_or(2000, |p| p.min(2000)));
-        } else if soc >= 76 {
-            self.soc_ratchet_ma = Some(self.soc_ratchet_ma.map_or(3000, |p| p.min(3000)));
-        }
         if self.last_ap_poll_ms == 0
             || now_ms.saturating_sub(self.last_ap_poll_ms) >= OEM_COPROC_AP_POLL_MS
         {
             self.last_ap_poll_ms = now_ms;
             self.active_expect_ma = self.ap_voted_ma;
         }
-        match self.soc_ratchet_ma {
-            Some(r) if self.active_expect_ma > 0 => self.active_expect_ma.min(r),
+        let floor_opt = if soc >= 86 {
+            Some(2000)
+        } else if soc >= 76 {
+            Some(3000)
+        } else {
+            None
+        };
+        if let Some(floor) = floor_opt {
+            if self.active_expect_ma > 0 {
+                let pre = self.pre_curr_ma.unwrap_or(self.active_expect_ma);
+                let a2 = pre.min(self.active_expect_ma);
+                self.active_expect_ma = a2;
+                self.pre_curr_ma = Some(a2.max(floor));
+                if a2 <= floor {
+                    self.max_curr_ma = Some(self.max_curr_ma.map_or(floor, |m| m.min(floor)));
+                }
+            }
+        }
+        match self.max_curr_ma {
+            Some(m) if self.active_expect_ma > 0 => self.active_expect_ma.min(m),
             _ => self.active_expect_ma,
         }
     }
 
     /// `VoocMonitorThread` `1000 ms` current check:
-    /// - `OCP #2`: `ibat > margin + expect` (`400` ADSP / `300` SOCCP), test `== 0` BEFORE decrement,
-    ///   **NEVER resets** when current returns to normal => cumulative 16th-tick trip!
+    /// - `OCP #2`: `Standard300` (`expect + 300`, no guard) or `Legacy400Min2000` (`expect + 400 && > 2000 mA`),
+    ///   test `== 0` BEFORE decrement, **NEVER resets** when current returns to normal => cumulative 16th-tick trip!
     /// - `OCP #3`: `vbat > 4484 && ibat > 8000` × `10` ticks (resets on recovery).
     pub(crate) fn step_vooc_curr_1s(&mut self, vbat_mv: i64, ibat_ma: i64) -> CoprocFault {
-        let margin = if self.is_soccp { 300 } else { 400 };
-        if self.active_expect_ma > 0 && ibat_ma > self.active_expect_ma + margin {
+        let ocp2_hit = match self.ocp2_rule {
+            CoprocOcp2Rule::Standard300 => {
+                self.active_expect_ma > 0 && ibat_ma > self.active_expect_ma + 300
+            }
+            CoprocOcp2Rule::Legacy400Min2000 => {
+                self.active_expect_ma > 0
+                    && ibat_ma > 2000
+                    && ibat_ma > self.active_expect_ma + 400
+            }
+        };
+        if ocp2_hit {
             if self.ocp2_rem == 0 {
                 return CoprocFault::Ocp2Trip;
             }

@@ -7675,6 +7675,17 @@ UFCS_CURR: OCPB_OPLUS_STG_VOTER:\ten=1 v=4200\n";
         ks_vooc.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
         Some(("VBUS_ADJ_RETRY_VOTER", BusMa(3000)))
     );
+
+    // DUAL_CELLS_PROTECTION_VOTER (RMX3800) IS a true hardware safety voter;
+    // PR_VOTER (sticky UFCS PR rising-plateau vote on UFCS_CURR) MUST remain excluded.
+    let dual_st = "UFCS_CURR: DUAL_CELLS_PROTECTION_VOTER:\ten=1 v=2000\n";
+    let ks_dual = parse_kernel_safety_votes(dual_st);
+    assert_eq!(
+        ks_dual.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
+        Some(("DUAL_CELLS_PROTECTION_VOTER", BusMa(2000)))
+    );
+    let pr_only_st = "UFCS_CURR: PR_VOTER:\ten=1 v=3500\n";
+    assert_eq!(parse_kernel_safety_votes(pr_only_st).vote, None);
 }
 
 #[test]

@@ -16,7 +16,8 @@ use crate::control::contract::{ControlOut, StartupObs, TickEvent, TickObs};
 use crate::control::engine::{ControlEngine, FAILSAFE_MAX_TRIPS};
 use crate::control::oem_plant::{
     oem_ap_voocphy_truncate_100ma, oem_ufcs_pr0_volt_step_mv, oem_ufcs_wire_quantize,
-    oem_vooc_curr_ceiling_quantize, CoprocFault, OemCoprocAndBtbModel, OemPpsKernelModel,
+    oem_vooc_curr_ceiling_quantize, CoprocFault, CoprocOcp2Rule, OemCoprocAndBtbModel,
+    OemPpsKernelModel,
     PpsBranch, PpsKernelEvent, OEM_COPROC_AP_POLL_MS, OEM_COPROC_MOS_TIMEOUT_MS,
     OEM_PPS_MONITOR_MS, OEM_UFCS_FLOOR_MA, OEM_UFCS_STEADY_MS, OEM_UFCS_STEP_MS,
 };
@@ -3341,7 +3342,7 @@ fn sim_40_cat_h_oem_plant_vooc_ceiling_cumulative_ocp2_ov2_btb8_and_qcom_mos_tim
         warm_stat: None,
         svooc_stat: None,
     });
-    let mut coproc = OemCoprocAndBtbModel::new(true, 2, 4570);
+    let mut coproc = OemCoprocAndBtbModel::new(CoprocOcp2Rule::Standard300, 2, 4570);
     for step in 0..20u64 {
         let now_ms = 1000 + step * 2000;
         let temp = 360 + (step as i64) * 5; // climbs into thermal derate
@@ -3377,7 +3378,7 @@ fn sim_40_cat_h_oem_plant_vooc_ceiling_cumulative_ocp2_ov2_btb8_and_qcom_mos_tim
 
     // 2. Non-resetting cumulative `OCP #2` (16th tick!), non-resetting `ov2` (6th tick!),
     //    8-tick AP BTB (UFCS & PPS), and flag-only >79°C QCOM BTB + 3000ms MOS_TIMEOUT:
-    let mut c2 = OemCoprocAndBtbModel::new(true, 2, 4570);
+    let mut c2 = OemCoprocAndBtbModel::new(CoprocOcp2Rule::Standard300, 2, 4570);
     c2.vote_vooc_curr(5000);
     c2.poll_ap_level(OEM_COPROC_AP_POLL_MS, 50);
     // 10 overcurrent ticks, then 5 normal recovery ticks (MUST NOT reset!), then 5 more = 15 (still None), 16th -> Ocp2Trip!
@@ -3424,7 +3425,73 @@ fn sim_40_cat_h_oem_plant_vooc_ceiling_cumulative_ocp2_ov2_btb8_and_qcom_mos_tim
         CoprocFault::MosTimeout
     );
 
-    // 3. Verify PYB110 (2S Non-ADSP PR=1) & PMH110/PMB110 mixed PR=0 / PR=1 model matrix accuracy
+    // 3. Verify `J07` PPS_IBAT_ABNOR_VOTER recovery (4th check clears; <601 mA resets counter),
+    //    `N10/N12` OCP #2 variants (Standard300 vs PJD110 Legacy400Min2000), and `N15` SOC 76/86 ratchet:
+    let mut pps = OemPpsKernelModel::new(PpsBranch::Bb0NonZero, CellSeries::S2, 2000, 9000);
+    for _ in 0..3 {
+        assert_eq!(pps.step_500ms(4300, 500), PpsKernelEvent::None);
+    }
+    assert_eq!(pps.step_500ms(4300, 500), PpsKernelEvent::IbatAbnorVoted);
+    assert!(pps.ibat_abnor_active);
+    // 700 -> 700 -> 500 (MUST reset!) -> 700 x3 (still active!) -> 4th 700 clears voter
+    assert_eq!(pps.step_500ms(4300, 700), PpsKernelEvent::None);
+    assert_eq!(pps.step_500ms(4300, 700), PpsKernelEvent::None);
+    assert!(pps.ibat_abnor_active);
+    assert_eq!(pps.step_500ms(4300, 500), PpsKernelEvent::None);
+    assert_eq!(pps.abnor_recover_cnt, 0, "J07: <601 mA must reset abnor_recover_cnt");
+    for _ in 0..3 {
+        assert_eq!(pps.step_500ms(4300, 700), PpsKernelEvent::None);
+        assert!(pps.ibat_abnor_active, "J07: must NOT clear before 4th consecutive >=601 mA check");
+    }
+    assert_eq!(pps.step_500ms(4300, 700), PpsKernelEvent::None);
+    assert!(!pps.ibat_abnor_active, "J07: 4th consecutive >=601 mA check must clear voter");
+
+    // Standard300 (SOCCP & PJZ110/PKR110 ADSP): 5350 > 5000+300 trips on 16th tick;
+    // Legacy400Min2000 (PJD110): 1950 > 1500+400 is guarded by `ibat > 2000 mA` (never trips),
+    // while 5350 <= 5000+400 does not trip and 5450 > 5000+400 trips on 16th tick.
+    let mut std_ocp = OemCoprocAndBtbModel::new(CoprocOcp2Rule::Standard300, 2, 4570);
+    std_ocp.vote_vooc_curr(5000);
+    std_ocp.poll_ap_level(OEM_COPROC_AP_POLL_MS, 50);
+    for _ in 0..15 {
+        assert_eq!(std_ocp.step_vooc_curr_1s(4300, 5350), CoprocFault::None);
+    }
+    assert_eq!(std_ocp.step_vooc_curr_1s(4300, 5350), CoprocFault::Ocp2Trip);
+
+    let mut pjd_ocp = OemCoprocAndBtbModel::new(CoprocOcp2Rule::Legacy400Min2000, 2, 4570);
+    pjd_ocp.vote_vooc_curr(1500);
+    pjd_ocp.poll_ap_level(OEM_COPROC_AP_POLL_MS, 50);
+    for _ in 0..20 {
+        assert_eq!(
+            pjd_ocp.step_vooc_curr_1s(4300, 1950),
+            CoprocFault::None,
+            "PJD110 OCP #2 must not trip when ibat <= 2000 mA"
+        );
+    }
+    pjd_ocp.vote_vooc_curr(5000);
+    pjd_ocp.poll_ap_level(OEM_COPROC_AP_POLL_MS * 2, 50);
+    for _ in 0..20 {
+        assert_eq!(pjd_ocp.step_vooc_curr_1s(4300, 5350), CoprocFault::None);
+    }
+    for _ in 0..15 {
+        assert_eq!(pjd_ocp.step_vooc_curr_1s(4300, 5450), CoprocFault::None);
+    }
+    assert_eq!(pjd_ocp.step_vooc_curr_1s(4300, 5450), CoprocFault::Ocp2Trip);
+
+    // N15 SOC 76/86 firmware ratchet: above floor does not hard-clamp immediately,
+    // dropping to <= 3000 locks max_curr at 3000, and SOC >= 86 dropping <= 2000 locks at 2000.
+    let mut n15 = OemCoprocAndBtbModel::new(CoprocOcp2Rule::Standard300, 2, 4570);
+    n15.vote_vooc_curr(5000);
+    assert_eq!(n15.poll_ap_level(OEM_COPROC_AP_POLL_MS, 78), 5000);
+    n15.vote_vooc_curr(2500);
+    assert_eq!(n15.poll_ap_level(OEM_COPROC_AP_POLL_MS * 2, 78), 2500);
+    n15.vote_vooc_curr(5000);
+    assert_eq!(n15.poll_ap_level(OEM_COPROC_AP_POLL_MS * 3, 78), 3000);
+    n15.vote_vooc_curr(1500);
+    assert_eq!(n15.poll_ap_level(OEM_COPROC_AP_POLL_MS * 4, 87), 1500);
+    n15.vote_vooc_curr(5000);
+    assert_eq!(n15.poll_ap_level(OEM_COPROC_AP_POLL_MS * 5, 87), 2000);
+
+    // 4. Verify PYB110 (2S Non-ADSP PR=1) & PMH110/PMB110 mixed PR=0 / PR=1 model matrix accuracy
     let (pol_pyb, _, caps_pyb) = policy_and_config_for_model("PYB110");
     assert_eq!(pol_pyb.cell_series, CellSeries::S2);
     assert!(!caps_pyb.ap_voocphy_known_adsp && caps_pyb.has_ap_voocphy && caps_pyb.has_ufcs_pr);
