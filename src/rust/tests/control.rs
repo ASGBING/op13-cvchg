@@ -15,18 +15,19 @@ use crate::control::{
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_warm_stat, post_timer_reset_target, pps_floor_stall_min_target,
     quantize_vooc_curr_ceiling_safe, should_conservative_engage, thermal_anti_windup_margin,
-    timer_reset_floor, timer_reset_peak_drop_req, timer_reset_poll_should_break, update_cool_mode,
-    ActuatorPacer, ActuatorProfile, ArbiterReq, ChargePhase, Controller, CvInput, DynamicsObs,
-    EffThresholds, FailsafeCutReq, FastProto, FullTermOutcome, FullTermSample, FullTermTracker,
-    GaugeTracker, KernelSafetyShadowTracker, LadderMode, MinArbiter, MinVotes, OvervoltCutReq,
-    PacerInput, PpsFloorObs, StockCsvSample, StockCsvTracker, SustainedPeakTracker, TfgGuardState,
-    ThermalInput, ThermalState, TickObs, TrThrottleObs, TrThrottleTracker, VoltageCvVoter,
-    VoteSource, COOL_ENTER_01C, COOL_EXIT_01C, FAILSAFE_MAX_TRIPS, HIGH_R_CLEAR_MOHM,
-    HIGH_R_COARSE_CAP_MA, HIGH_R_MIN_CELL_IBAT_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
-    POST_CUT_CALM_MS, POST_DROP_CALM_MS, QCOM_PPS_MOS_WD_GUARD_MS, SHELL_GATE_OFF_01C,
-    SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS,
-    STOCK_CSV_QUIET_MAX_IBAT_MA, STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA,
-    SUSTAINED_PEAK_WINDOW_MS, TFG_HARD_FLOOR_01C, TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA,
+    timer_reset_floor, timer_reset_peak_drop_req, update_cool_mode, ActuatorPacer, ActuatorProfile,
+    ArbiterReq, ChargePhase, Controller, CvInput, DynamicsObs, EffThresholds, FailsafeCutReq,
+    FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
+    KernelSafetyShadowTracker, LadderMode, MinArbiter, MinVotes, OvervoltCutReq, PacerInput,
+    PpsFloorObs, StockCsvSample, StockCsvTracker, SustainedPeakTracker, TfgGuardState,
+    ThermalInput, ThermalState, TickObs, TimerResetPollTracker, TrPollBreak, TrPollObs,
+    TrThrottleObs, TrThrottleTracker, VoltageCvVoter, VoteSource, COOL_ENTER_01C, COOL_EXIT_01C,
+    FAILSAFE_MAX_TRIPS, HIGH_R_CLEAR_MOHM, HIGH_R_COARSE_CAP_MA, HIGH_R_MIN_CELL_IBAT_MA,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, POST_CUT_CALM_MS, POST_DROP_CALM_MS,
+    QCOM_PPS_MOS_WD_GUARD_MS, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C,
+    SHELL_GATE_SVOOC_ON_01C, STOCK_CSV_INTERVAL_MS, STOCK_CSV_QUIET_MAX_IBAT_MA,
+    STOCK_CSV_QUIET_STOP_MS, STOCK_CSV_RESUME_IBAT_MA, SUSTAINED_PEAK_WINDOW_MS,
+    TFG_HARD_FLOOR_01C, TR_DIP_RECOVERY_GRACE_MS, TR_POLL_STEP_MS, TR_RECOVERY_RISE_MA,
     UFCS_PR_FULL_TABLE_MIN_TEMP_01C, VOOC_TYPE2_CURR_TABLE, VOOC_TYPE3_CURR_TABLE,
     WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
@@ -3701,23 +3702,56 @@ fn test_shell_temp_default_gate_hysteresis_ufcs_and_svooc() {
 
 #[test]
 fn test_timer_reset_poll_debounce_and_plk110_burst_rejection() {
-    // 1. Transient wired_online=0 while usb/online=1 (PLK110 TIMER_RESET #3 vbus=1mV) must NOT break
-    let mut hits = 0u32;
-    for _ in 0..6 {
-        assert!(!timer_reset_poll_should_break(Some(true), 0, &mut hits));
+    let mk_o = |usb: Option<bool>, wired: i64, ct: i64, check_fb: bool, now_ms: u64| TrPollObs {
+        usb_online: usb,
+        wired_online: wired,
+        charge_type: ct,
+        check_fallback_proto: check_fb,
+        now_ms,
+    };
+    // 1a. Single transient wired_online=0 (< 3.0s) while usb/online=1 (normal adapter hard reset)
+    //     MUST NOT break; recovering to wired_online=1 clears offline timer.
+    let mut tr = TimerResetPollTracker::new(1);
+    for i in 0..6u64 {
+        assert_eq!(
+            tr.step(mk_o(Some(true), 0, 0, true, 1_000 + i * TR_POLL_STEP_MS)),
+            TrPollBreak::Continue
+        );
     }
-    assert!(hits >= 6);
-    // Recovering wired_online=1 clears offline_hits
-    assert!(!timer_reset_poll_should_break(Some(true), 1, &mut hits));
-    assert_eq!(hits, 0);
-    // True unplug (usb_online=Some(false) && wired_online=0) breaks on 2nd consecutive poll
-    assert!(!timer_reset_poll_should_break(Some(false), 0, &mut hits));
-    assert!(timer_reset_poll_should_break(Some(false), 0, &mut hits));
-    // Missing usb_online node breaks conservatively on 3rd consecutive poll
-    hits = 0;
-    assert!(!timer_reset_poll_should_break(None, 0, &mut hits));
-    assert!(!timer_reset_poll_should_break(None, 0, &mut hits));
-    assert!(timer_reset_poll_should_break(None, 0, &mut hits));
+    assert_eq!(tr.step(mk_o(Some(true), 1, 4, true, 2_500)), TrPollBreak::Continue);
+    // 1b. Second independent 1->0 drop edge (PJZ110 TR#3 hiccup) immediately returns Hiccup
+    //     so VOOC_DISABLE=1 / UFCS_DISABLE=1 is released before kernel state_keep switches!
+    assert_eq!(tr.step(mk_o(Some(true), 0, 0, true, 3_000)), TrPollBreak::Hiccup);
+
+    // 1c. Continuous wired_online=0 >= 3000ms (even with usb_online=Some(true)) breaks as Hiccup
+    let mut tr_stuck = TimerResetPollTracker::new(1);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 3_750)), TrPollBreak::Continue);
+    assert_eq!(tr_stuck.step(mk_o(Some(true), 0, 0, true, 4_000)), TrPollBreak::Hiccup);
+
+    // 1d. True unplug (usb_online=Some(false) && wired_online=0) breaks on 2nd poll;
+    //     missing usb_online breaks on 3rd poll.
+    let mut tr_unp = TimerResetPollTracker::new(1);
+    assert_eq!(tr_unp.step(mk_o(Some(false), 0, 0, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_unp.step(mk_o(Some(false), 0, 0, true, 1_250)), TrPollBreak::Unplug);
+    let mut tr_none = TimerResetPollTracker::new(1);
+    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_250)), TrPollBreak::Continue);
+    assert_eq!(tr_none.step(mk_o(None, 0, 0, true, 1_500)), TrPollBreak::Unplug);
+
+    // 1e. Stable QC/PD (6/11/12) debounced for 1250ms: brief PD->UFCS C-to-C transition (<1.25s)
+    //     does NOT break, while sustained QC2 (ct=11) breaks cleanly at >=1250ms; DCP(4) never breaks.
+    let mut tr_fb = TimerResetPollTracker::new(1);
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 6, true, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 6, true, 2_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 4, true, 2_250)), TrPollBreak::Continue); // reset
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 3_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 4_000)), TrPollBreak::Continue);
+    assert_eq!(tr_fb.step(mk_o(Some(true), 1, 11, true, 4_250)), TrPollBreak::FallbackProto);
+    // Stage 2 (check_fallback_proto=false) never breaks on PD/QC
+    let mut tr_s2 = TimerResetPollTracker::new(1);
+    assert_eq!(tr_s2.step(mk_o(Some(true), 1, 6, false, 1_000)), TrPollBreak::Continue);
+    assert_eq!(tr_s2.step(mk_o(Some(true), 1, 6, false, 5_000)), TrPollBreak::Continue);
 
     // 2. PLK110 120W replay pattern: 15s burst at 10.75A followed by 8.85A plateau must NOT trigger throttle
     let mut pt = SustainedPeakTracker::default();
@@ -7460,13 +7494,13 @@ fn test_issue16_active_protos_terminate_tr_grace_plc_and_no_active_duplication()
     assert_eq!(r_tt_soc[0].note, "stock_tail");
     assert_eq!(r_tt_soc[0].soc, 100);
 
-    // 2. TR_GRACE_EXIT -> Idle -> low-freq stock_tail
+    // 2. TR_GRACE_EXIT (UFCS ct=15 still at 5V when 8s ramp grace expires) -> Idle -> low-freq stock_tail
     let (mut eng_tr, _) = ControlEngine::new(cfg.clone(), policy.clone(), caps, true);
     let _ = eng_tr.step_tick(&mk_ufcs(1000, 9000, 40, 4100, 4000));
     assert!(eng_tr.is_engaged());
     let _ = eng_tr.finish_timer_reset(
         Some(BatteryLog {
-            charge_type: 4,
+            charge_type: 15,
             wired_online: 1,
             wired_vbus_mv: 5000,
             ui_soc: 40,
@@ -8575,6 +8609,120 @@ fn test_cap_sanity_placeholders_debounce_adsp_vbus_and_thermal_clamp_safety() {
     let out_rec = eng_a.step_tick(&mk_adsp(3_000, 7381));
     assert!(eng_a.is_adsp_assist());
     assert!(matches!(out_rec.hw.control, ControlOut::AdspAssist { .. }));
+}
+
+#[test]
+fn test_tr_qc_exit_offline_failsafe_recovery_and_proto_switch_ovp_retention() {
+    use crate::control::{ControlEngine, ControlOut, StartupObs, TickEvent};
+
+    let pol = DevicePolicy::op13_baseline();
+    let cfg = Config::default_for(&pol);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        ..PlatformCaps::default()
+    };
+
+    // 1. PJZ110 TR#3 regression: UFCS finish_timer_reset landing on QC2 (ct=11) with renego=0
+    //    must immediately release to Idle + latch UFCS TR without arming 8s grace or TrVerify!
+    let (mut eng_tr, _) = ControlEngine::new(cfg.clone(), pol.clone(), caps, true);
+    let mk_u = |now_ms: u64, ct: i64, onl: i64, vbus: i64, vbat: i64, ibat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: ct,
+            wired_online: onl,
+            wired_vbus_mv: vbus,
+            ui_soc: 50,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 340,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = eng_tr.step_tick(&mk_u(1_000, 15, 1, 9000, 4200, 9000));
+    let _ = eng_tr.step_tick(&mk_u(22_000, 15, 1, 9000, 4250, 9000));
+    assert!(eng_tr.is_engaged());
+    let done_qc = eng_tr.finish_timer_reset(
+        Some(BatteryLog {
+            charge_type: 11,
+            wired_online: 1,
+            wired_vbus_mv: 8738,
+            ui_soc: 50,
+            vbat_mv: 4200,
+            ibat_ma: 967,
+            batt_temp: 340,
+            ..Default::default()
+        }),
+        25_000,
+        false,
+        2000,
+        4,
+        true,
+    );
+    assert!(!eng_tr.is_engaged(), "UFCS TR landing on QC2 (ct=11) must release immediately to Idle");
+    assert!(eng_tr.session.is_tr_latched(FastProto::Ufcs));
+    assert!(
+        !done_qc.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TR_VERIFY armed"))),
+        "QC2 fallback must not arm TrVerify: {:?}",
+        done_qc
+    );
+
+    // 2. Offline FailsafeLatch recovery + PROTO_SWITCH OVP retention:
+    //    - Instant FAILSAFE latches CHG_DISABLE=1 with derated ovp_cap_ma / backoff=-20mV / conservative_cell.
+    //    - Kernel drives `wired_online=0` while `usb_online=Some(true)` -> MUST still run calm_ocv 5s
+    //      recovery (no permanent deadlock in step_offline!).
+    //    - After recovery, charger briefly shows DCP(4) then returns to UFCS(15) (`PROTO_SWITCH 4 -> 15`):
+    //      `ovp_cap_ma`, `ovp_backoff_mv`, and `conservative_cell` MUST remain intact!
+    let (mut eng_fs, _) = ControlEngine::new(cfg.clone(), pol.clone(), caps, true);
+    let _ = eng_fs.init_session(&StartupObs {
+        now_ms: 500, dry_run: false, cvchg_loaded: true, init_temp: Some(320),
+        ht_hold_exists: false, plc_on: false, plc_status: "0".to_string(),
+        warm_stat: None, svooc_stat: None,
+    });
+    let _ = eng_fs.step_tick(&mk_u(1_000, 15, 1, 9200, 4400, 5000));
+    let out_latch = eng_fs.step_tick(&mk_u(2_000, 15, 1, 9200, 4615, 5000));
+    assert!(eng_fs.is_failsafe_latched());
+    assert!(out_latch.hw.chg_disable);
+    let saved_ovp_cap = eng_fs.session.ovp_cap_ma.expect("ovp_cap_ma set");
+    assert_eq!(eng_fs.session.ovp_backoff_mv, 20);
+    assert!(eng_fs.session.conservative_cell);
+
+    // CHG_DISABLE=1 drives wired_online=0 while usb_online=Some(true): calm rest at 4350mV / 0mA for 5s
+    let out_h1 = eng_fs.step_tick(&mk_u(3_000, 0, 0, 5000, 4350, 0));
+    assert!(eng_fs.is_failsafe_latched());
+    assert!(out_h1.hw.chg_disable);
+    let out_rec = eng_fs.step_tick(&mk_u(8_500, 0, 0, 5000, 4350, 0));
+    assert!(!eng_fs.is_failsafe_latched(), "wired_online=0 with usb_online=1 must still recover after 5s calm");
+    assert!(!out_rec.hw.chg_disable, "recovery must clear CHG_DISABLE");
+
+    // Transient DCP(4) -> UFCS(15) (`PROTO_SWITCH 4 -> 15`) must preserve all cell OVP state!
+    let _ = eng_fs.step_tick(&mk_u(10_000, 4, 1, 5100, 4350, 500));
+    let out_re = eng_fs.step_tick(&mk_u(11_000, 15, 1, 9200, 4350, 3000));
+    assert!(eng_fs.is_engaged());
+    assert_eq!(eng_fs.session.ovp_cap_ma, Some(saved_ovp_cap));
+    assert_eq!(eng_fs.session.ovp_backoff_mv, 20);
+    assert!(eng_fs.session.conservative_cell);
+    assert!(eng_fs.active().unwrap().cv.dcir.pinned_conservative);
+    assert!(matches!(out_re.hw.control, ControlOut::Active { bus_ma, .. } if bus_ma <= saved_ovp_cap.0));
+
+    // Also verify high-SOC 30s resting handover (`FailsafeBreaker`) works while `wired_online == 0`
+    let _ = eng_fs.step_tick(&mk_u(12_000, 15, 1, 9200, 4615, 3000)); // 2nd trip
+    assert!(eng_fs.is_failsafe_latched());
+    // Resting OCV 4490mV (> calm_vbat_max=4440, <= rest_vbat_max=4500) at 0mA with wired_online=0
+    let _ = eng_fs.step_tick(&mk_u(13_000, 0, 0, 5000, 4490, 0));
+    assert!(eng_fs.is_failsafe_latched());
+    let out_brk = eng_fs.step_tick(&mk_u(44_000, 0, 0, 5000, 4490, 0));
+    assert!(!out_brk.hw.chg_disable, "30s high-SOC rest at wired_online=0 must hand over to stock breaker");
+    assert_eq!(eng_fs.phase_name(), "failsafe_latched");
+    // Unplug while wired_online=0 && usb_online=Some(false) still exits cleanly
+    let mut unplug = mk_u(45_000, 0, 0, 0, 4490, 0);
+    unplug.usb_online = Some(false);
+    assert_eq!(eng_fs.step_tick(&unplug).exit_code, Some(0));
 }
 
 #[test]

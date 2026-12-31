@@ -866,28 +866,119 @@ impl TrThrottleTracker {
 /// while accurately latching genuine 100W/120W sustained plateaus (~150–180s before throttle).
 pub(crate) const SUSTAINED_PEAK_WINDOW_MS: u64 = 20_000;
 
-/// Decide whether `TIMER_RESET` post-pulse renegotiation polling should break out as a true
-/// cable unplug when `wired_online == 0`.
-///
-/// During adapter hard resets, `battery_log` `wired_online` can momentarily dip to `0` (`vbus=1mV`)
-/// while `/sys/class/power_supply/usb/online` stays `1` before UFCS re-handshakes 1–2s later.
-/// Breaking immediately on a single `wired_online == 0` prematurely clears `VOOC_DISABLE=1` and
-/// drops to `renego=0`. Require `usb_online == Some(false)` for 2 consecutive polls (or 3 polls
-/// when `usb_online` is unavailable) before treating it as a real unplug.
-pub(crate) fn timer_reset_poll_should_break(
-    usb_onl: Option<bool>,
-    wired_onl: i64,
-    offline_hits: &mut u32,
-) -> bool {
-    if wired_onl != 0 {
-        *offline_hits = 0;
-        return false;
+/// Unified polling cadence (ms) for post-`TIMER_RESET` renegotiation loops (UFCS & AP-SVOOC).
+/// `250 ms` captures sub-second adapter handshake hiccups (~680 ms offline dips) that `1000 ms` missed.
+pub(crate) const TR_POLL_STEP_MS: u64 = 250;
+
+/// Outcome of one post-`TIMER_RESET` poll frame evaluated by `TimerResetPollTracker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrPollBreak {
+    Continue,
+    /// Confirmed physical cable unplug (`usb_online == Some(false)` x2, or missing node x3).
+    Unplug,
+    /// Repeated handshake hiccup (`>= 2` `wired_online` 1->0 drop edges) or sustained
+    /// `wired_online == 0` (`>= 3000 ms`) even while `usb_online == Some(true)`. Breaking early
+    /// releases temporary `*_DISABLE=1` so kernel `state_keep` can switch to backup fast-charge.
+    Hiccup,
+    /// Stable fallback onto a lower non-target protocol (`PD=6 / QC2=11 / QC3=12`) sustained
+    /// for `>= 1250 ms` (debounced so brief C-to-C PD->UFCS/PPS handshakes are never aborted).
+    FallbackProto,
+}
+
+/// Strongly typed per-frame input for `TimerResetPollTracker::step`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrPollObs {
+    pub(crate) usb_online: Option<bool>,
+    pub(crate) wired_online: i64,
+    pub(crate) charge_type: i64,
+    pub(crate) check_fallback_proto: bool,
+    pub(crate) now_ms: u64,
+}
+
+/// Pure per-stage post-`TIMER_RESET` early-break tracker shared by UFCS (`MmiPulse`) and
+/// AP-SVOOC (`VoocDisableCycle` Stage 2 & Stage 3).
+/// Each stage MUST construct a fresh instance so SVOOC Stage 2's intentional `VOOC_DISABLE=1`
+/// drop edge never carries over into Stage 3 renegotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimerResetPollTracker {
+    prev_wired_online: Option<i64>,
+    drop_edges: u8,
+    offline_since_ms: Option<u64>,
+    unplug_hits: u8,
+    missing_usb_offline_hits: u8,
+    fallback_since_ms: Option<u64>,
+}
+
+impl TimerResetPollTracker {
+    pub(crate) const HICCUP_EDGES: u8 = 2;
+    pub(crate) const CONTINUOUS_OFFLINE_MS: u64 = 3_000;
+    pub(crate) const FALLBACK_DEBOUNCE_MS: u64 = 1_250;
+
+    pub(crate) const fn new(initial_wired_online: i64) -> Self {
+        Self {
+            prev_wired_online: Some(initial_wired_online),
+            drop_edges: 0,
+            offline_since_ms: None,
+            unplug_hits: 0,
+            missing_usb_offline_hits: 0,
+            fallback_since_ms: None,
+        }
     }
-    *offline_hits = offline_hits.saturating_add(1);
-    match usb_onl {
-        Some(false) => *offline_hits >= 2,
-        Some(true) => false,
-        None => *offline_hits >= 3,
+
+    pub(crate) fn step(&mut self, obs: TrPollObs) -> TrPollBreak {
+        if obs.wired_online == 0 {
+            self.fallback_since_ms = None;
+            if self.prev_wired_online != Some(0) {
+                self.drop_edges = self.drop_edges.saturating_add(1);
+            }
+            self.prev_wired_online = Some(0);
+
+            match obs.usb_online {
+                Some(false) => {
+                    self.unplug_hits = self.unplug_hits.saturating_add(1);
+                    self.missing_usb_offline_hits = 0;
+                    if self.unplug_hits >= 2 {
+                        return TrPollBreak::Unplug;
+                    }
+                }
+                None => {
+                    self.missing_usb_offline_hits =
+                        self.missing_usb_offline_hits.saturating_add(1);
+                    self.unplug_hits = 0;
+                    if self.missing_usb_offline_hits >= 3 {
+                        return TrPollBreak::Unplug;
+                    }
+                }
+                Some(true) => {
+                    self.unplug_hits = 0;
+                    self.missing_usb_offline_hits = 0;
+                }
+            }
+
+            if self.drop_edges >= Self::HICCUP_EDGES {
+                return TrPollBreak::Hiccup;
+            }
+            let since = *self.offline_since_ms.get_or_insert(obs.now_ms);
+            if obs.now_ms.saturating_sub(since) >= Self::CONTINUOUS_OFFLINE_MS {
+                return TrPollBreak::Hiccup;
+            }
+            return TrPollBreak::Continue;
+        }
+
+        self.prev_wired_online = Some(obs.wired_online);
+        self.offline_since_ms = None;
+        self.unplug_hits = 0;
+        self.missing_usb_offline_hits = 0;
+
+        if obs.check_fallback_proto && matches!(obs.charge_type, 6 | 11 | 12) {
+            let since = *self.fallback_since_ms.get_or_insert(obs.now_ms);
+            if obs.now_ms.saturating_sub(since) >= Self::FALLBACK_DEBOUNCE_MS {
+                return TrPollBreak::FallbackProto;
+            }
+        } else {
+            self.fallback_since_ms = None;
+        }
+        TrPollBreak::Continue
     }
 }
 

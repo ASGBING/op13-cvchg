@@ -62,7 +62,8 @@ use io::{file_meta_sig, read_proto_status_votes};
 use proto::CurrentActuator;
 #[cfg(not(test))]
 use thresholds::{
-    timer_reset_poll_should_break, SvoocSoftExitTracker, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+    SvoocSoftExitTracker, TimerResetPollTracker, TrPollBreak, TrPollObs,
+    SVOOC_EXIT_LOW_VBUS_FALLBACK_MS, TR_POLL_STEP_MS,
 };
 
 // ---- Test-only re-exports for `src/rust/tests/` ----
@@ -112,12 +113,12 @@ pub(crate) use thresholds::{
     desired_ladder_mode, effective_temp_bounds, effective_temp_bounds_for_proto,
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_tfg_stat, should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req,
-    timer_reset_poll_should_break, EffThresholds, FullTermOutcome, FullTermSample,
-    FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, KernelSafetyVote,
-    PpsUnlockStat, SustainedPeakTracker, SvoocSoftExitTracker, TfgStat, TrThrottleObs,
+    EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyParseResult,
+    KernelSafetyShadowTracker, KernelSafetyVote, PpsUnlockStat, SustainedPeakTracker,
+    SvoocSoftExitTracker, TfgStat, TimerResetPollTracker, TrPollBreak, TrPollObs, TrThrottleObs,
     TrThrottleTracker, TrVerify, TrVerifyOutcome, PPS_SAFE_CLAMP_NO_LADDER_MV,
     SUSTAINED_PEAK_WINDOW_MS, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS, TR_DIP_RECOVERY_GRACE_MS,
-    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    TR_POLL_STEP_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1335,17 +1336,30 @@ impl Controller {
             return false;
         }
 
-        let (mut poll, mut renego_ok, mut latest_batt) = (0u32, self.env.dry_run, None);
-        let mut offline_hits = 0u32;
+        let (mut poll_ms, mut renego_ok, mut latest_batt) = (0u64, self.env.dry_run, None);
         if !self.env.dry_run {
-            while poll < 12 && !STOP_REQUESTED.load(Ordering::Relaxed) {
-                sleep_interruptible(1000);
-                poll += 1;
+            let mut poll_tracker = TimerResetPollTracker::new(1);
+            let poll_start = now_ms();
+            while poll_ms < 12_000 && !STOP_REQUESTED.load(Ordering::Relaxed) {
+                sleep_interruptible(TR_POLL_STEP_MS);
+                let now = now_ms();
+                poll_ms = now.saturating_sub(poll_start);
                 let usb_onl = self.read_usb_online_opt();
                 if let Some(b) = self.fetch_valid_batt() {
                     let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
                     latest_batt = Some(b);
-                    if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                    let brk = poll_tracker.step(TrPollObs {
+                        usb_online: usb_onl,
+                        wired_online: onl,
+                        charge_type: ct,
+                        check_fallback_proto: true,
+                        now_ms: now,
+                    });
+                    if brk != TrPollBreak::Continue {
+                        log_line(&format!(
+                            "TIMER_RESET ufcs poll early_break={:?} ms={} ct={} onl={}",
+                            brk, poll_ms, ct, onl
+                        ));
                         break;
                     }
                     if onl == 0 {
@@ -1359,28 +1373,48 @@ impl Controller {
                         }
                         TimerResetPoll::Continue => {}
                     }
-                } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
-                    break;
+                } else {
+                    let brk = poll_tracker.step(TrPollObs {
+                        usb_online: usb_onl,
+                        wired_online: 0,
+                        charge_type: 0,
+                        check_fallback_proto: false,
+                        now_ms: now,
+                    });
+                    if brk != TrPollBreak::Continue {
+                        log_line(&format!(
+                            "TIMER_RESET ufcs poll early_break={:?} ms={} fetch_none",
+                            brk, poll_ms
+                        ));
+                        break;
+                    }
                 }
             }
         }
 
         self.restore_temp_proto_disable();
         let done_ev = self.engine.finish_timer_reset(
-            latest_batt, now_ms(), renego_ok, pulse_ms, poll, cvchg_loaded(&self.env),
+            latest_batt,
+            now_ms(),
+            renego_ok,
+            pulse_ms,
+            (poll_ms / 1000) as u32,
+            cvchg_loaded(&self.env),
         );
         self.handle_events(done_ev);
         true
     }
 
     /// Stage 2 helper: poll until AP-VOOCPHY exits and 3.0s `check_charger_out_work` completes.
+    /// Uses a stage-local `TimerResetPollTracker` so Stage 2's intentional `VOOC_DISABLE=1` drop
+    /// edge never leaks into Stage 3 renegotiation.
     pub(crate) fn wait_svooc_soft_exit(&self, budget_ms: u64, step_ms: u64, settle_ms: u64) -> (bool, Option<BatteryLog>) {
         if self.env.dry_run {
             return (true, None);
         }
         let mut exit_ok = false;
         let mut latest_batt = None;
-        let mut offline_hits = 0u32;
+        let mut poll_tracker = TimerResetPollTracker::new(1);
         let mut tracker = SvoocSoftExitTracker::new(
             self.engine.batt.vooc_online_keep,
             SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
@@ -1394,14 +1428,28 @@ impl Controller {
             let usb_onl = self.read_usb_online_opt();
             if let Some(b) = self.fetch_valid_batt() {
                 latest_batt = Some(b);
-                if timer_reset_poll_should_break(usb_onl, b.wired_online, &mut offline_hits) {
+                if poll_tracker.step(TrPollObs {
+                    usb_online: usb_onl,
+                    wired_online: b.wired_online,
+                    charge_type: b.charge_type,
+                    check_fallback_proto: false,
+                    now_ms: now,
+                }) != TrPollBreak::Continue
+                {
                     break;
                 }
                 if tracker.step(&b, now) {
                     exit_ok = true;
                     break;
                 }
-            } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
+            } else if poll_tracker.step(TrPollObs {
+                usb_online: usb_onl,
+                wired_online: 0,
+                charge_type: 0,
+                check_fallback_proto: false,
+                now_ms: now,
+            }) != TrPollBreak::Continue
+            {
                 break;
             }
         }
@@ -1415,7 +1463,8 @@ impl Controller {
     }
 
     /// Stage 3 helper: poll until a fresh SVOOC session (`ap_seen > pre_ap_seen`) reaches >7V,
-    /// or abort immediately on UFCS/PPS crosstalk or unplug.
+    /// or abort immediately on UFCS/PPS crosstalk, adapter hiccups, stable fallback, or unplug.
+    /// Fresh `TimerResetPollTracker` per Stage 3 call guarantees Stage 2 drop edges start at 0.
     pub(crate) fn poll_svooc_renegotiation(
         &self,
         tr_proto: ActiveProto,
@@ -1429,16 +1478,28 @@ impl Controller {
         let mut renego_ok = false;
         let mut poll_ms = 0u64;
         let mut latest_batt = None;
-        let mut offline_hits = 0u32;
+        let mut poll_tracker = TimerResetPollTracker::new(1);
         let renego_start = now_ms();
         while poll_ms < budget_ms && !STOP_REQUESTED.load(Ordering::Relaxed) {
             sleep_interruptible(step_ms);
-            poll_ms = now_ms().saturating_sub(renego_start);
+            let now = now_ms();
+            poll_ms = now.saturating_sub(renego_start);
             let usb_onl = self.read_usb_online_opt();
             if let Some(b) = self.fetch_valid_batt() {
                 let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
                 latest_batt = Some(b);
-                if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                let brk = poll_tracker.step(TrPollObs {
+                    usb_online: usb_onl,
+                    wired_online: onl,
+                    charge_type: ct,
+                    check_fallback_proto: true,
+                    now_ms: now,
+                });
+                if brk != TrPollBreak::Continue {
+                    log_line(&format!(
+                        "TIMER_RESET svooc poll early_break={:?} ms={} ct={} onl={}",
+                        brk, poll_ms, ct, onl
+                    ));
                     break;
                 }
                 if onl == 0 {
@@ -1460,7 +1521,14 @@ impl Controller {
                     }
                     TimerResetPoll::Continue => {}
                 }
-            } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
+            } else if poll_tracker.step(TrPollObs {
+                usb_online: usb_onl,
+                wired_online: 0,
+                charge_type: 0,
+                check_fallback_proto: false,
+                now_ms: now,
+            }) != TrPollBreak::Continue
+            {
                 break;
             }
         }
@@ -1549,7 +1617,7 @@ impl Controller {
         }
 
         let (renego_ok, poll_ms, poll_batt) =
-            self.poll_svooc_renegotiation(tr_proto, pre_ap_seen, 12_000, 500);
+            self.poll_svooc_renegotiation(tr_proto, pre_ap_seen, 12_000, TR_POLL_STEP_MS);
         let latest_batt = poll_batt.or(exit_batt);
 
         // Stage 4: restore competing protocol disables and commit outcome (including Stage 4 verifier / latch).

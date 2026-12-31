@@ -1536,7 +1536,7 @@ impl ControlEngine {
             self.batt.wired_online,
             self.batt.charge_type,
         );
-        let mut svooc_failed_release = false;
+        let mut tr_failed_release: Option<FastProto> = None;
         let mut svooc_failed_stay_active = false;
         let mut tr_armed_req: Option<(i64, i64, i64)> = None;
         if let Some(a) = self.active_mut() {
@@ -1549,12 +1549,12 @@ impl ControlEngine {
                 && onl == 1
                 && ct == proto.chgtype()
                 && v_high;
-            a.saw_high_v = renego_ok || still_hv_svooc;
-            a.renegotiate_until_ms = if !renego_ok
+            let ufcs_ramping_target = strat == TimerResetStrategy::MmiPulse
+                && !renego_ok
                 && onl == 1
-                && !hit_competing
-                && strat == TimerResetStrategy::MmiPulse
-            {
+                && ct == proto.chgtype();
+            a.saw_high_v = renego_ok || still_hv_svooc;
+            a.renegotiate_until_ms = if ufcs_ramping_target {
                 post_now_ms.saturating_add(8000)
             } else {
                 0
@@ -1574,8 +1574,7 @@ impl ControlEngine {
             a.last_hard_red_ep_seq = 0;
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
 
-            let arm_verify = renego_ok
-                || (strat == TimerResetStrategy::MmiPulse && a.renegotiate_until_ms > 0);
+            let arm_verify = renego_ok || ufcs_ramping_target;
             if proto.supports_timer_reset() && arm_verify {
                 if pre_peak.0 >= timer_reset_floor(eff_cap).0 {
                     let v = TrVerify::new(pre_peak, post_now_ms);
@@ -1590,8 +1589,12 @@ impl ControlEngine {
                     if still_hv_svooc {
                         svooc_failed_stay_active = true;
                     } else {
-                        svooc_failed_release = true;
+                        tr_failed_release = Some(FastProto::Svooc);
                     }
+                } else if strat == TimerResetStrategy::MmiPulse && !hit_competing {
+                    // UFCS fell back to QC/PD/DCP/offline after hiccup or timeout:
+                    // release to stock & latch UFCS TR immediately (never hang 8s or arm TrVerify).
+                    tr_failed_release = Some(FastProto::Ufcs);
                 }
             }
         }
@@ -1621,11 +1624,14 @@ impl ControlEngine {
                 &mut ev,
                 "TR_LATCH proto=14 reason=exit_timeout_stay_active -> keep Active & thermal".to_string(),
             );
-        } else if svooc_failed_release {
-            self.session.latch_tr(FastProto::Svooc);
+        } else if let Some(failed_proto) = tr_failed_release {
+            self.session.latch_tr(failed_proto);
             Self::log(
                 &mut ev,
-                "TR_LATCH proto=14 reason=renego_failed -> release to stock".to_string(),
+                format!(
+                    "TR_LATCH proto={} reason=renego_failed -> release to stock",
+                    failed_proto.chgtype()
+                ),
             );
             self.enter_phase(ChargePhase::Idle, false);
         }
@@ -1656,6 +1662,19 @@ impl ControlEngine {
             return early;
         }
         if self.batt.wired_online != 1 {
+            // True unplug (`usb_online != Some(true)`) ALWAYS exits cleanly via `step_offline`.
+            // When `CHG_DISABLE=1` pulls `wired_online` to 0 while USB remains connected
+            // (`usb_online == Some(true)`), keep running `step_failsafe` recovery timers
+            // (`low_vbat` / `5s calm_ocv` / `30s high_soc_rest -> FailsafeBreaker`) so charging
+            // never deadlocks indefinitely in `FAILSAFE_HOLD`.
+            if self.is_failsafe_latched()
+                && obs.usb_online == Some(true)
+                && is_valid_cell_vbat_mv(self.batt.vbat_mv)
+            {
+                if let Some(early) = self.step_failsafe(obs, &mut ev) {
+                    return early;
+                }
+            }
             return self.step_offline(obs, usb_str, ev);
         }
         if let Some(early) = self.step_failsafe(obs, &mut ev) {
@@ -2233,16 +2252,15 @@ impl ControlEngine {
             return Some(self.finish_tick(obs, std::mem::take(ev), 2000, false));
         }
 
-        // Direct protocol switch (drops old ActiveSession automatically)
+        // Direct protocol switch (drops old ActiveSession automatically while preserving
+        // cell-level session OVP memory: `ovp_cap_ma`, `ovp_backoff_mv`, and `conservative_cell`
+        // survive transient 15->2/4->15 blips and FAILSAFE 15->4->15 recoveries until unplug).
         if self.last_chgtype == 0 {
             self.last_chgtype = self.batt.charge_type;
         } else if self.batt.charge_type != self.last_chgtype {
             let (prev, next) = (self.last_chgtype, self.batt.charge_type);
             Self::log(ev, format!("PROTO_SWITCH {} -> {}; old CURR cleared & protocol state reset", prev, next));
             self.last_chgtype = next;
-            self.session.ovp_cap_ma = None;
-            self.session.ovp_backoff_mv = 0;
-            self.session.conservative_cell = false;
             if self.is_engaged() {
                 if let Some(np) = FastProto::from_chgtype(next).filter(|&p| {
                     self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref())
@@ -2250,6 +2268,10 @@ impl ControlEngine {
                 }) {
                     let ks_limit = Self::effective_kernel_safety(np, obs);
                     let mut fresh = ActiveSession::new(np, self.caps.has_ufcs_pr, now);
+                    if self.session.conservative_cell {
+                        fresh.cv.dcir.high_r_mode = true;
+                        fresh.cv.dcir.pinned_conservative = true;
+                    }
                     fresh.gauge.resync_baseline_sample(
                         CellMv(self.batt.vbat_mv), CellMa(self.batt.ibat_ma), self.policy.cell_series, self.v_high_ok(), now,
                     );
