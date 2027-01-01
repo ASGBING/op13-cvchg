@@ -645,13 +645,6 @@ pub fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(dead_code)]
-pub fn epoch_secs_f64() -> String {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => format!("{}.{:09}", d.as_secs(), d.subsec_nanos()),
-        Err(_) => "0.000000000".to_string(),
-    }
-}
 
 /// Parse `date +%z` format (e.g. "+0800", "-0530", "+0000") into seconds east of UTC.
 pub fn parse_tz_offset_hhmm(raw: &str) -> Option<i64> {
