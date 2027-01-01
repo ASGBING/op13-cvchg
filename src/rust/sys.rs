@@ -645,6 +645,7 @@ pub fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub fn epoch_secs_f64() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => format!("{}.{:09}", d.as_secs(), d.subsec_nanos()),
