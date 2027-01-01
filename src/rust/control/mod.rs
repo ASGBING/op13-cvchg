@@ -1000,23 +1000,9 @@ impl Controller {
         }
     }
 
-    fn write_csv_row(&mut self, r: &CsvRowData) {
-        let line = format!(
-            "{},{},{},{},{},{},{},{},{}\n",
-            epoch_secs_f64(), r.soc, r.vbat_mv, r.ibat_ma, r.temp01, r.vbus_mv, r.chgtype, r.target_ma, r.note
-        );
-        if self.csv_file.is_none() {
-            self.csv_file = OpenOptions::new().create(true).append(true).open(&self.log_csv).ok();
-        }
-        if let Some(ref mut f) = self.csv_file {
-            if f.write_all(line.as_bytes()).is_ok() {
-                return;
-            }
-        }
-        self.csv_file = OpenOptions::new().create(true).append(true).open(&self.log_csv).ok();
-        if let Some(ref mut f) = self.csv_file {
-            let _ = f.write_all(line.as_bytes());
-        }
+    fn write_csv_row(&mut self, _r: &CsvRowData) {
+        // Session CSV recording disabled (no cvchg-run-*.csv created).
+        let _ = &self.csv_file;
     }
 
     fn write_thermal_file(&mut self) {
@@ -1756,13 +1742,6 @@ impl Controller {
             return 1;
         }
         self.compress_old_csvs();
-        let _ = fs::write(
-            &self.log_csv,
-            format!(
-                "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n{},init,,,,,,,start series={}\n",
-                epoch_secs_f64(), self.engine.policy.cell_series.as_str()
-            ),
-        );
 
         let (plc_on, plc_status) = plc_bypass_status(&self.env);
         let (init_hw, init_ev) = self.engine.init_session(&StartupObs {
