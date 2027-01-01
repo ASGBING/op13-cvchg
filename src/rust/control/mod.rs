@@ -19,8 +19,7 @@ mod sim;
 mod thermal;
 mod thresholds;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +30,7 @@ use crate::config::load_config_and_policy;
 use crate::device::{PlatformCaps, ProtoDisableMode};
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks_opts, cv_set,
-    cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
+    cvchg_loaded, epoch_secs, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
     plc_bypass_status, read_battery_log, read_num_val, read_proc_argv, read_trimmed,
     set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
